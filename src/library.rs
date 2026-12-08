@@ -952,3 +952,83 @@ pub fn verified_opencode_installer() -> Result<bool, String> {
     attempt
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample() -> serde_json::Value {
+        json!({"version":2,"apps":BUILT_INS.iter().map(|app|
+            json!({"id":app.id,"title":app.title,"publisher_url":"","enabled":true})).collect::<Vec<_>>()})
+    }
+
+    #[test]
+    #[ignore = "read-only public HTTPS smoke; requires network"]
+    fn live_catalogue_https() {
+        let rows = entries().unwrap();
+        assert!(rows.iter().any(|row| row.id == "opencode"));
+        println!(
+            "{} approved titles from the live CT-183 catalogue",
+            rows.len()
+        );
+    }
+
+    #[test]
+    fn accepts_six_approved_titles_and_hides_disabled_entry() {
+        let mut doc = sample();
+        doc["apps"][2]["enabled"] = false.into();
+        let rows = parse_catalog(doc.to_string().as_bytes()).unwrap();
+        assert_eq!(rows.len(), 5);
+        assert!(rows.iter().all(|app| app.id != "blender"));
+    }
+
+    #[test]
+    fn remote_metadata_cannot_choose_program_arguments_or_override_publishers() {
+        let mut doc = sample();
+        doc["apps"][0]["publisher_url"] = "https://untrusted.net/".into();
+        assert!(parse_catalog(doc.to_string().as_bytes()).is_err());
+        let mut doc = sample();
+        doc["apps"][0]["args"] = json!(["/launch"]);
+        assert!(parse_catalog(doc.to_string().as_bytes()).is_err());
+        let mut doc = sample();
+        doc["apps"][1]["id"] = "opencode".into();
+        assert!(parse_catalog(doc.to_string().as_bytes()).is_err());
+    }
+
+    #[test]
+    fn windows_discovery_rejects_non_pe_dll_and_wrong_desktop_type() {
+        use std::io::Cursor;
+        assert!(verify_windows_pe(Cursor::new(b"not a PE")).is_err());
+        let mut header = [0; 160];
+        header[..2].copy_from_slice(b"MZ");
+        header[60] = 64;
+        header[64..68].copy_from_slice(b"PE\0\0");
+        header[68..70].copy_from_slice(&0x8664u16.to_le_bytes());
+        header[86] = 2;
+        header[156] = 2;
+        assert!(verify_windows_pe(Cursor::new(header)).is_ok());
+        header[87] = 0x20;
+        assert!(verify_windows_pe(Cursor::new(header)).is_err());
+        header[87] = 0;
+        header[156] = 1;
+        assert!(verify_windows_pe(Cursor::new(header)).is_err());
+    }
+
+    #[test]
+    fn publisher_validation_denies_installer_payloads_and_network_addresses() {
+        assert!(physical_url("https://krita.org/en/"));
+        for bad in [
+            "https://example.com/run.EXE",
+            "https://127.0.0.1/a",
+            "https://a.local/",
+            "https://x.com:8443/a",
+            "https://x.com/%2e%2e/a",
+            "https://x.com/?a=1",
+            "https://x.com//example.com",
+            "https://user@host.com/",
+            "file:///C:/run.exe",
+        ] {
+            assert!(!physical_url(bad), "{bad}");
+        }
+    }
+}

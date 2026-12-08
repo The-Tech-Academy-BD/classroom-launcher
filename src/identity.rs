@@ -416,6 +416,21 @@ fn device_from(role: Role, packet: Packet, remember: bool) -> NativeDevice {
                    #[cfg(test)] requests: None }
 }
 
+#[cfg(test)]
+pub(crate) fn fixture_portal(role: Role, requests: impl Fn(&str, Option<Value>) -> Result<Value, ApiError> + Send + Sync + 'static) -> NativeDevice {
+    let mut instance = fixture(role);
+    instance.requests = Some(Box::new(requests));
+    instance
+}
+
+#[cfg(test)]
+pub(crate) fn fixture(role: Role) -> NativeDevice {
+    device_from(role, Packet { seat: format!("fixture-{}",role.name()), auth: Authorization {
+        refresh: "a".repeat(43), api: "scoped-fixture".into(), device: "b".repeat(43),
+        deadline: Instant::now() + Duration::from_secs(1800),
+    }}, false)
+}
+
 pub fn sign_in(remember: bool, open_browser: impl Fn(&str) -> Result<(), String>) -> Result<NativeDevice, String> {
     let result = (|| {
         let _reservation = if remember { Some(reservation()?) } else { None };
@@ -486,3 +501,44 @@ pub fn sign_out(identity: &mut NativeDevice) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_one_verified_callback_and_rejects_cross_run_or_duplicates() {
+        let state = "a".repeat(43);
+        let code = "b".repeat(43);
+        let path = format!("GET {CALLBACK}?code={code}&state={state} HTTP/1.1");
+        assert_eq!(callback_value(&path, &state), Some(Ok(code.clone())));
+        assert!(callback_value(&path, &code).is_none());
+        assert!(callback_value(&path.replace("code=", "error="), &state).is_none());
+        assert!(callback_value(&path.replace("&state=", "&state=x&state="), &state).is_none());
+        assert!(callback_value(&path.replace(CALLBACK, "/wrong"), &state).is_none());
+        assert_eq!(callback_value(&format!("GET {CALLBACK}?state={state}&error=access_denied HTTP/1.1"), &state), Some(Err(())));
+    }
+
+    #[test]
+    fn role_credentials_cannot_be_swapped() {
+        let scoped = json!({"role":"student","purpose":"workbench","seat":"student-test",
+                            "session":"a".repeat(43),"csrf":"a".repeat(43),"device":"a".repeat(43),
+                            "refresh":"a".repeat(43),"expires_in":900});
+        assert!(access(scoped.clone(), Role::Student).is_ok());
+        assert!(access(scoped, Role::Staff).is_err());
+        assert_eq!(device::target(Role::Student), "net.thetechacademy.ct183.classroom/student/workbench");
+    }
+    #[test]
+    fn switched_device_persists_rotation_before_the_stale_caller_is_denied() {
+        let received = Packet { seat: "replacement-seat".into(), auth: Authorization {
+            refresh: "r".repeat(43), api: "replacement-api".into(), device: "x".repeat(43),
+            deadline: Instant::now() + Duration::from_secs(300),
+        }};
+        let mut ordered = Vec::new();
+        assert!(checked_rotation("first", "original", &received, |new| {
+            ordered.push(new.to_owned());
+            Ok(())
+        }).is_err());
+        assert_eq!(ordered, vec!["r".repeat(43)]);
+    }
+
+}

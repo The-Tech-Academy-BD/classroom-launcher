@@ -272,3 +272,21 @@ impl Checkout {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn opened_checkout_cannot_be_borrowed_and_blocks_traversal() {
+        let directory = tempfile::tempdir().unwrap();
+        let folder = directory.path().canonicalize().unwrap();
+        let checkout = Checkout::bound(&folder, "student", "first", "test-project").unwrap();
+        assert!(Checkout::bound(&folder, "student", "different", "test-project").is_err());
+        assert!(Checkout::bound(&folder, "staff", "first", "test-project").is_err());
+        assert!(checkout.replace_file("../out.txt", None, Some("escape")).is_err());
+        assert!(checkout.replace_file("CON/main.js", None, Some("escape")).is_err());
+        checkout.replace_file("app/main.js", None, Some("export const value = 5;")).unwrap();
+        let files = checkout.snapshot().unwrap();
+        assert!(checkout.replace_file("app/main.js", None, Some("wrong revision")).is_err());
+        assert_eq!(checkout.changes(&files).unwrap().0.len(), 1);
+    }
+}

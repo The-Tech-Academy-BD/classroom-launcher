@@ -159,6 +159,9 @@ extern "system" {
     fn DestroyWindow(hwnd: Handle) -> i32;
     fn PostQuitMessage(code: i32);
     fn GetDlgItem(hwnd: Handle, id: i32) -> Handle;
+    fn GetWindowLongW(hwnd: Handle, index: i32) -> i32;
+    fn IsWindowEnabled(hwnd: Handle) -> i32;
+    fn GetWindowTextW(hwnd: Handle, text: *mut u16, max: i32) -> i32;
     fn SetWindowTextW(hwnd: Handle, text: *const u16) -> i32;
     fn EnableWindow(hwnd: Handle, enable: i32) -> i32;
     fn SendMessageW(hwnd: Handle, msg: u32, w: usize, l: isize) -> isize;
@@ -318,6 +321,7 @@ struct Window {
     sender: Sender<Event>,
     receiver: Receiver<Event>,
     shared_only: bool,
+    smoke: bool,
     entries: Vec<Listing>,
     approved: bool,
     verified: bool,
@@ -332,12 +336,13 @@ struct Window {
 thread_local! { static GUI: RefCell<Option<Window>> = const { RefCell::new(None) }; }
 
 impl Window {
-    fn new(shared_only: bool) -> Self {
+    fn new(shared_only: bool, smoke: bool) -> Self {
         let (sender, receiver) = channel();
         Self {
             sender,
             receiver,
             shared_only,
+            smoke,
             entries: library::placeholders(),
             approved: false,
             verified: false,
@@ -1355,8 +1360,12 @@ unsafe extern "system" fn window_proc(hwnd: Handle, msg: u32, w: usize, l: isize
                 WM_CREATE=>{
                     populate(hwnd);
                     model.set_models(hwnd,Vec::new());
-                    SetTimer(hwnd,1,80,null_mut());
-                    if model.shared_only {model.load_catalogue(hwnd)} else {model.sign_in(hwnd,true)}
+                    if model.smoke {
+                        model.redraw(hwnd);
+                    } else {
+                        SetTimer(hwnd,1,80,null_mut());
+                        if model.shared_only {model.load_catalogue(hwnd)} else {model.sign_in(hwnd,true)}
+                    }
                 }
                 WM_TIMER=>model.progress(hwnd),
                 WM_CLOSE=>{
@@ -1405,9 +1414,48 @@ unsafe extern "system" fn window_proc(hwnd: Handle, msg: u32, w: usize, l: isize
     DefWindowProcW(hwnd, msg, w, l)
 }
 
+// Check actual HWNDs from the normal window procedure without displaying a window
+// or starting catalogue requests, browser sign-in, or saved-device restoration.
+unsafe fn verify_hidden_controls(hwnd: Handle) -> ResultText {
+    let visible = |id| {
+        let handle = ctrl(hwnd, id);
+        !handle.is_null() && GetWindowLongW(handle, -16) as u32 & WS_VISIBLE != 0
+    };
+    for id in [ID_SIGN_IN, ID_FOLDER, ID_REFRESH, ID_CHANGELOG] {
+        if !visible(id) {
+            return Err(format!("Expected Classroom control {id} is missing."));
+        }
+    }
+    for id in [ID_SIGN_OUT, ID_SHARED, ID_REMEMBER] {
+        if ctrl(hwnd, id).is_null() || visible(id) {
+            return Err(format!("Signed-out shared Classroom control {id} is incorrect."));
+        }
+    }
+    let placeholders = library::placeholders();
+    if placeholders.len() != 6 {
+        return Err("Expected six built-in classroom apps.".into());
+    }
+    for (slot, app) in placeholders.iter().enumerate() {
+        let slot = slot as u16;
+        let title = ctrl(hwnd, 200 + slot);
+        let mut buffer = [0; 128];
+        let count = GetWindowTextW(title, buffer.as_mut_ptr(), buffer.len() as i32) as usize;
+        if !visible(200 + slot) || String::from_utf16_lossy(&buffer[..count]) != app.title {
+            return Err(format!("Missing Classroom tile {}.", app.title));
+        }
+        for id in [FIRST_OPEN + slot, FIRST_GET + slot] {
+            if !visible(id) || IsWindowEnabled(ctrl(hwnd, id)) != 0 {
+                return Err(format!("Signed-out Classroom tile action {id} is incorrect."));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn run() -> ResultText {
-    let shared_only = std::env::args_os().any(|arg| arg == "--shared");
-    GUI.with(|cell| *cell.borrow_mut() = Some(Window::new(shared_only)));
+    let smoke = std::env::args_os().any(|arg| arg == "--smoke-hidden");
+    let shared_only = smoke || std::env::args_os().any(|arg| arg == "--shared");
+    GUI.with(|cell| *cell.borrow_mut() = Some(Window::new(shared_only, smoke)));
     unsafe {
         let initialized = CoInitializeEx(null_mut(), 2) >= 0;
         let result: ResultText = (|| {
@@ -1447,6 +1495,11 @@ pub fn run() -> ResultText {
             if hwnd.is_null() {
                 return Err("Windows could not open Classroom.".into());
             }
+            if smoke {
+                let result = verify_hidden_controls(hwnd);
+                DestroyWindow(hwnd);
+                return result;
+            }
             ShowWindow(hwnd, 5);
             UpdateWindow(hwnd);
             let mut msg: Msg = zeroed();
@@ -1468,8 +1521,10 @@ pub fn run() -> ResultText {
         if initialized {
             CoUninitialize();
         }
-        if let Err(message) = &result {
-            ask(null_mut(), "TTA Classroom", message, 0x10);
+        if !smoke {
+            if let Err(message) = &result {
+                ask(null_mut(), "TTA Classroom", message, 0x10);
+            }
         }
         result
     }

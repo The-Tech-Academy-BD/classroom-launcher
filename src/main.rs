@@ -14,7 +14,7 @@ mod mac_keychain;
 mod windows_ui;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const CHANGELOG: &str = "First native classroom preview. Includes the school app library, enrolled Google sign-in, private folder selection, private local coding, explicitly approved hosted models where eligible, and confirmed private staging. Use the pilot workspace to access hosted preview controls. Embedded preview and general executable project tests are still pending.";
+pub const CHANGELOG: &str = "Preview 0.1.1 adds repeatable release builds for Windows x64, Windows ARM64, and universal macOS. The classroom library, enrolled Google sign-in, coding workspaces and explicit private staging remain available under your existing permissions.";
 
 fn main() {
     #[cfg(target_os = "windows")]

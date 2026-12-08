@@ -231,3 +231,22 @@ fn exercise(browser: &Path, assets: &Files, entry: &str) -> Result<String, Strin
     Ok(dom)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires installed Chrome or Edge and loopback"]
+    fn actual_browser_failing_then_passing_test() {
+        let files = |expected| [("index.html".into(), "<!doctype html><body><h1>Bird count</h1></body>".into()),
+            ("app.js".into(), "export const total = items => items.length;".into()),
+            ("project.test.js".into(), format!("import {{total}} from './app.js'; test('count two entries', () => total(['a','b']) === {expected});"))]
+            .into_iter().collect::<Files>();
+        let fail = check("test", 1, &files(3));
+        assert_eq!(fail["passed"],false,"{fail}");
+        assert!(fail["output"].as_str().unwrap().contains("FAIL count two entries"),"{fail}");
+        let pass = check("test", 2, &files(2));
+        assert_eq!(pass["passed"],true,"{pass}");
+        assert!(pass["output"].as_str().unwrap().contains("PASS count two entries"),"{pass}");
+        assert_eq!(check("build",2,&files(2))["passed"],true);
+    }
+}

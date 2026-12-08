@@ -536,7 +536,7 @@ impl Bridge<'_> {
         let id = request.get("id")?.clone();
         let result = match request["method"].as_str()? {
             "initialize" => json!({"protocolVersion":request["params"]["protocolVersion"].as_str().unwrap_or("2025-03-26"),
-                                   "capabilities":{"tools":{}},"serverInfo":{"name":"tta-classroom","version":"0.1.0"}}),
+                                   "capabilities":{"tools":{}},"serverInfo":{"name":"tta-classroom","version":crate::VERSION}}),
             "ping" => json!({}),
             "tools/list" => json!({"tools": self.tools.iter().map(|name| describe(name)).collect::<Vec<_>>() }),
             "tools/call" => {
@@ -808,3 +808,241 @@ fn describe(action: &str) -> Value {
         "required":required,"additionalProperties":false}})
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn v2_profile_uses_the_existing_python_separators() {
+        let same = python_identity(&["staff","test","project","staging"],Some(false));
+        assert_eq!(same, hex(Sha256::digest(br#"["staff", "test", "project", "staging", false]"#)));
+        assert_ne!(same, python_identity(&["student","test","project","staging"],Some(false)));
+    }
+
+    #[test]
+    fn renewed_revision_can_repeat_a_read() {
+        let listed = json!({"tool_calls":[{"function":{"name":"tta_list","arguments":"{}"}}]});
+        let wrote = json!({"tool_calls":[{"function":{"name":"tta_write","arguments":"{}"}}]});
+        assert!(duplicate_action(&[listed.clone()],"list",&json!({})));
+        assert!(!duplicate_action(&[listed,wrote],"list",&json!({})));
+    }
+
+    #[test]
+    fn private_model_profile_never_enables_native_shell_or_other_providers() {
+        let tools = ["read".into(), "write".into()].into_iter().collect();
+        let config = profile(&tools, MODEL);
+        assert_eq!(config["permission"]["*"],"deny");
+        assert_eq!(config["permission"]["tta_write"],"allow");
+        assert_eq!(config["enabled_providers"],json!(["tta-build"]));
+        assert_eq!(config["provider"]["tta-build"]["options"]["apiKey"],"{env:TTA_BUILD_LOCAL_KEY}");
+    }
+
+    #[test]
+    #[ignore = "requires installed stock OpenCode, local model fixtures, and loopback"]
+    fn stock_native_cli_with_fixture_broker() {
+        let binary = std::env::var_os("TTA_NATIVE_OPENCODE_BIN").expect("Set an installed stock OpenCode CLI path");
+        for role in [Role::Staff, Role::Student] {
+            let work = tempfile::tempdir().unwrap();
+            let path = work.path().canonicalize().unwrap();
+            let checkout = Checkout::open(&path, &crate::identity::fixture(role), "fixture-app").unwrap();
+            checkout.replace_file("sketch/Blink.ino",None,Some("void setup() {}\nvoid loop() {}\n")).unwrap();
+            let profile_root = path.join(".profile");
+            private_dir(&profile_root).unwrap();
+            runtime_paths(&profile_root).unwrap();
+
+            let tools: BTreeSet<_> = ["list","read","write","replace","build","test"].into_iter().map(str::to_owned).collect();
+            let project = Project { id:"fixture-app".into(),permissions:tools.clone() };
+            let identity = crate::identity::fixture(role);
+            let server = Server::http("127.0.0.1:0").unwrap();
+            let address = server.server_addr().to_ip().unwrap();
+            let secret = random().unwrap();
+            let count = std::sync::atomic::AtomicUsize::new(0);
+            let next_count = std::sync::atomic::AtomicUsize::new(0);
+            let fixture = |prompt: &str| {
+                if prompt.contains("ESP32-C3 product site") {
+                    assert!(!prompt.contains("unrelated-sibling"),"{prompt}");
+                    let observed = ["game.html", "sketch/Blink.ino", "score.js", "project.test.js", "unrelated-sibling.json",
+                        "ESPC3_Web/package.json", "ESPC3_Web/app/page.jsx", "ESPC3_Web/app/layout.jsx", "ESPC3_Web/next.config.mjs"]
+                        .into_iter().filter_map(|name|fs::read_to_string(path.join(name)).ok().map(|value|(name.to_owned(),value))).collect();
+                    let version = Checkout::revision(&observed);
+                    let body = match next_count.fetch_add(1,Ordering::SeqCst) {
+                        0 => json!({"tool":"build","args":{"language":"python"}}),
+                        1 => return json!({"local_error":"Private Qwen permits four inference steps in a rolling five-minute window.","retry_after":23}),
+                        2 => json!({"tool":"replace","args":{"path":"ESPC3_Web/app/page.jsx","version":version,
+                            "before":"<main><h1>New project</h1></main>",
+                            "after":"<main><h1>ESP32-C3</h1><p>32-bit RISC-V · up to 160 MHz · Wi-Fi and Bluetooth LE</p></main>"}}),
+                        3 => json!({"tool":"write","args":{"path":"ESPC3_Web/next.config.mjs","version":version,
+                            "content":"export default {output:'export',experimental:{cpus:1}};\n"}}),
+                        4 => json!({"text":"Customized the ESP32-C3 site. The production compiler has not run."}),
+                        _ => panic!("Unexpected Next fixture inference."),
+                    };
+                    return json!({"content":body.to_string(),"provider":"tta-local","model":"staff-local",
+                                  "cost_upper_usd":"0","finish_reason":"stop"});
+                }
+                assert!(!prompt.contains("fixture-bearer"));
+                let call = count.fetch_add(1, Ordering::SeqCst);
+                let version = Checkout::revision(&[
+                    ("sketch/Blink.ino".to_string(),"void setup() {}\nvoid loop() {}\n".to_string())
+                ].into_iter().collect());
+                let observed_revision = || {
+                    let files = ["game.html","sketch/Blink.ino","score.js","project.test.js"]
+                        .into_iter().filter_map(|name| fs::read_to_string(path.join(name)).ok().map(|content| (name.to_owned(),content))).collect();
+                    Checkout::revision(&files)
+                };
+                let (body,reason) = match call {
+                    0 => (json!({"tool":"write","args":{"version":version,"path":"game.html","content":"<!doctype html><body><h1>Bird game</h1></body>"}}), "stop"),
+                    1 => (json!({"text":"fixture output exceeded its limit"}), "length"),
+                    2 => (json!({"tool":"list","args":{}}), "stop"),
+                    3 => {
+                        let files = [
+                            ("game.html".to_owned(),"<!doctype html><body><h1>Bird game</h1></body>".to_owned()),
+                            ("sketch/Blink.ino".to_owned(),"void setup() {}\nvoid loop() {}\n".to_owned()),
+                        ].into_iter().collect();
+                        (json!({"tool":"replace","args":{"version":Checkout::revision(&files),"path":"game.html",
+                                    "before":"Bird game","after":"Bird game · score 2"}}), "stop")
+                    }
+                    4 => (json!({"text":"Saved the game score change."}),"stop"),
+                    5 => (json!({"tool":"write","args":{"version":observed_revision(),"path":"score.js","content":"export const points = () => 1;"}}),"stop"),
+                    6 => (json!({"tool":"write","args":{"version":observed_revision(),"path":"project.test.js",
+                           "content":"import { points } from './score.js'; test('bird-score',()=> points() === 2);"}}),"stop"),
+                    7 | 10 => (json!({"tool":"test","args":{"language":"node"}}),"stop"),
+                    8 => { assert!(prompt.contains("FAIL bird-score"), "{prompt}"); (json!({"text":"Behavioral test failed."}),"stop") }
+                    9 => (json!({"tool":"replace","args":{"version":observed_revision(),"path":"score.js","before":"=> 1","after":"=> 2"}}),"stop"),
+                    11 => { assert!(prompt.contains("PASS bird-score"), "{prompt}"); (json!({"text":"Behavioral test passed after the edit."}),"stop") }
+                    _ => panic!("Unexpected fixture inference."),
+                };
+                json!({"content":body.to_string(),"provider":"tta-local","model":"staff-local",
+                       "cost_upper_usd":"0","finish_reason":reason})
+            };
+            let bridge = Bridge { project:&project,identity:&identity,checkout:Mutex::new(checkout),tools:&tools,
+                authorization:format!("Bearer {secret}"),host:address.to_string(),route:None,
+                seen:Mutex::new(std::collections::BTreeMap::new()),fixture:Some(&fixture) };
+            let config = profile_root.join("test-config.json");
+            atomic(&config,&profile(&tools,MODEL).to_string()).unwrap();
+            let done = AtomicBool::new(false);
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    while !done.load(Ordering::Relaxed) {
+                        if let Ok(Some(request)) = server.recv_timeout(Duration::from_millis(50)) {
+                            bridge.serve(request);
+                        }
+                    }
+                });
+                let prompt = |text: &str, session: Option<&str>| {
+                    let mut command=Command::new(&binary);
+                    child_environment(&mut command,&profile_root,&config,&format!("http://{address}"),&secret);
+                    command.current_dir(profile_root.join("workspace")).args(["--standalone","run","--format","json"]);
+                    if let Some(session) = session { command.args(["--session",session]); }
+                    command.arg(text);
+                    let captured=command.output().unwrap();
+                    (String::from_utf8_lossy(&captured.stdout).into_owned(),String::from_utf8_lossy(&captured.stderr).into_owned(),captured.status.success())
+                };
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let (first, error, ok) = prompt("Create a game.html showing Bird game.",None);
+                    assert!(ok,"{error} / {first}");
+                    assert!(first.contains("output limit"),"{error} / {first}");
+                    assert!(path.join("game.html").exists(),"{error} / {first}");
+                    let session = first.lines().filter_map(|line|serde_json::from_str::<Value>(line).ok())
+                        .find_map(|item|item["sessionID"].as_str().map(str::to_owned)).unwrap();
+                    let (listed,error,ok) = prompt("List project files",Some(&session));
+                    assert!(ok && listed.contains("sketch/Blink.ino"),"{error} / {listed}");
+                    let (second,error,ok) = prompt("Continue the game. Change its heading to show score 2.",Some(&session));
+                    assert!(ok && second.contains("Saved the game score change"),"{error} / {second}");
+                    assert!(fs::read_to_string(path.join("game.html")).unwrap().contains("score 2"));
+                    assert_eq!(fs::read_to_string(path.join("sketch/Blink.ino")).unwrap(),"void setup() {}\nvoid loop() {}\n");
+                    assert_eq!(count.load(Ordering::SeqCst),5);
+                    if std::env::var_os("TTA_STOCK_BROWSER_QA").is_some() {
+                        let (fail,error,ok) = prompt("Add points behavior and test for two points.",Some(&session));
+                        assert!(ok && fail.contains("Behavioral test failed"),"{error} / {fail}");
+                        let (pass,error,ok) = prompt("Fix the points return value and run the existing test.",Some(&session));
+                        assert!(ok && pass.contains("Behavioral test passed"),"{error} / {pass}");
+                        assert_eq!(count.load(Ordering::SeqCst),12);
+                    }
+                    if let Some(modules) = std::env::var_os("TTA_NEXT_FIXTURE_MODULES") {
+                        let sibling = path.join("unrelated-sibling.json");
+                        fs::write(&sibling,r#"{"unchanged":"unrelated-sibling"}"#).unwrap();
+                        let (first,error,ok) = prompt("Build an ESP32-C3 product site using Next.js in a folder called ESPC3_Web.",None);
+                        assert!(ok && first.contains("Wait 23 seconds"),"{error} / {first}");
+                        assert!(first.contains("Next.js scaffold"),"{first}");
+                        let sess = first.lines().filter_map(|line|serde_json::from_str::<Value>(line).ok())
+                            .find_map(|item|item["sessionID"].as_str().map(str::to_owned)).unwrap();
+                        let (follow,error,ok) = prompt("Continue",Some(&sess));
+                        assert!(ok && follow.contains("Customized the ESP32-C3 site"),"{error} / {follow}");
+                        assert_eq!(fs::read_to_string(sibling).unwrap(),r#"{"unchanged":"unrelated-sibling"}"#);
+                        assert_eq!(next_count.load(Ordering::SeqCst),5);
+                        #[cfg(unix)]
+                        {
+                            let app = path.join("ESPC3_Web");
+                            std::os::unix::fs::symlink(&modules,app.join("node_modules")).unwrap();
+                            let home = path.join(".next-home");
+                            private_dir(&home).unwrap();
+                            let output = Command::new("node").current_dir(&app).env_clear()
+                                .env("PATH","/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin")
+                                .env("HOME",home).env("CI","true").env("NEXT_TELEMETRY_DISABLED","1")
+                                .args(["node_modules/next/dist/bin/next","build","--webpack"]).output().unwrap();
+                            assert!(output.status.success(),"{}",String::from_utf8_lossy(&output.stderr));
+                            let result = fs::read_to_string(app.join("out/index.html")).unwrap();
+                            assert!(result.contains("ESP32-C3") && result.contains("160 MHz"));
+                        }
+                    }
+                }));
+                done.store(true,Ordering::Relaxed);
+                result.unwrap();
+            });
+        }
+    }
+
+
+    #[test]
+    fn explicit_stage_rechecks_account_role_grant_and_local_revision_before_one_upload() {
+        for role in [Role::Staff, Role::Student] {
+            let root = tempfile::tempdir().unwrap();
+            let folder = root.path().canonicalize().unwrap();
+            let calls = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let observed = calls.clone();
+            let device = crate::identity::fixture_portal(role, move |operation,data| {
+                observed.lock().unwrap().push(operation.to_owned());
+                let result = match operation {
+                    "projects" => json!({"projects":[{"id":"fixture-app","environments":{"staging":["read","write","infer","list"]}}]}),
+                    "action" => {
+                        let data = data.unwrap();
+                        assert_eq!(data["project"],"fixture-app");
+                        assert_eq!(data["environment"],"staging");
+                        if data["action"] == "list" { json!({"version":0,"files":[]}) } else {
+                            assert_eq!(data["action"],"write");
+                            assert_eq!(data["payload"]["version"],0);
+                            assert_eq!(data["payload"]["files"],json!({"index.html":"<!doctype html><title>Stage fixture</title>"}));
+                            json!({"version":1})
+                        }
+                    }
+                    _ => panic!("unexpected network operation"),
+                };
+                Ok(result)
+            });
+            let checkout = Checkout::open(&folder,&device,"fixture-app").unwrap();
+            checkout.replace_file("index.html",None,Some("<!doctype html><title>Old</title>")).unwrap();
+            let stale = plan_stage(&device,"fixture-app",&folder).unwrap();
+            assert_eq!(calls.lock().unwrap().as_slice(),["projects"]);
+            checkout.replace_file("index.html",Some("<!doctype html><title>Old</title>"),Some("<!doctype html><title>Stage fixture</title>")).unwrap();
+            assert!(stage_project(&device,"fixture-app",&folder,stale).is_err());
+            assert_eq!(calls.lock().unwrap().as_slice(),["projects","projects"]);
+            let approved = plan_stage(&device,"fixture-app",&folder).unwrap();
+            assert_eq!(approved.files, vec!["index.html"]);
+            assert_eq!(stage_project(&device,"fixture-app",&folder,approved).unwrap(),1);
+            let observed = calls.lock().unwrap();
+            assert_eq!(observed.iter().filter(|entry| *entry == "action").count(),2);
+        }
+    }
+
+    #[test]
+    fn student_has_only_routes_from_its_own_approved_project() {
+        let catalog = json!({"project_inference":[{"project":"student-own","environment":"staging","inference":{
+            "scope":"freeform_project","hosted_models":["Auto","sol-6.2","astra-6.2"],
+            "hosted_routes":[{"provider":"openai","model":"gpt-6.2-sol"}]
+        }}]});
+        assert!(offered_routes(&catalog,Role::Student,"other-project").is_empty());
+        let routes = offered_routes(&catalog,Role::Student,"student-own");
+        assert_eq!(routes.iter().map(|route| route.alias.as_str()).collect::<Vec<_>>(),vec!["Auto","sol-6.2"]);
+        assert_eq!(routes[0].backend,"student-project-auto");
+    }
+
+}
