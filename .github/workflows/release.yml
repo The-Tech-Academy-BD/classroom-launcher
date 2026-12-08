@@ -1,0 +1,168 @@
+name: Native launcher prerelease
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Tag-push and manual runs share the same publication lane.
+concurrency:
+  group: native-classroom-release
+  cancel-in-progress: false
+
+jobs:
+  source:
+    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check version, notes, and tracked release inputs
+        run: |
+          python3 ci/publish.py
+          python3 -B -m unittest discover --start-directory ci --pattern test_publish.py
+          python3 ci/package.py source --ref HEAD --out dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-source
+          path: dist/*.zip
+          if-no-files-found: error
+          overwrite: true
+
+  windows:
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            runner_arch: X64
+            arch: x64
+            target: x86_64-pc-windows-msvc
+          - runner: windows-11-arm
+            runner_arch: ARM64
+            arch: arm64
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    env:
+      RUSTFLAGS: '-C target-feature=+crt-static'
+      RUST_VERSION: '1.95.0'
+      RUST_TARGET: ${{ matrix.target }}
+      PACKAGE_ARCH: ${{ matrix.arch }}
+      EXPECTED_RUNNER_ARCH: ${{ matrix.runner_arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+          architecture: ${{ matrix.arch }}
+      - name: Test, build and launch the Windows package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:RUNNER_ARCH -ne $env:EXPECTED_RUNNER_ARCH) {
+            throw "Expected $env:EXPECTED_RUNNER_ARCH, got $env:RUNNER_ARCH"
+          }
+          rustup toolchain install "$env:RUST_VERSION" --profile minimal --target "$env:RUST_TARGET"
+          cargo "+$env:RUST_VERSION" test --locked --target "$env:RUST_TARGET"
+          cargo "+$env:RUST_VERSION" build --locked --release --target "$env:RUST_TARGET"
+          python ci/package.py windows --binary "target/$env:RUST_TARGET/release/tta-classroom.exe" --arch "$env:PACKAGE_ARCH" --out dist --smoke
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-windows-${{ matrix.arch }}
+          path: dist/*.zip
+          if-no-files-found: error
+          overwrite: true
+
+  macos:
+    needs: source
+    runs-on: macos-15
+    timeout-minutes: 35
+    env:
+      RUST_VERSION: '1.95.0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Test, build and launch the universal package on Apple Silicon
+        shell: bash
+        run: |
+          test "$(uname -m)" = arm64
+          rustup toolchain install "$RUST_VERSION" --profile minimal \
+            --target x86_64-apple-darwin --target aarch64-apple-darwin
+          cargo "+$RUST_VERSION" test --locked --target aarch64-apple-darwin
+          cargo "+$RUST_VERSION" build --locked --release --target x86_64-apple-darwin
+          cargo "+$RUST_VERSION" build --locked --release --target aarch64-apple-darwin
+          python3 ci/package.py macos \
+            --x64 target/x86_64-apple-darwin/release/tta-classroom \
+            --arm64 target/aarch64-apple-darwin/release/tta-classroom \
+            --out dist --smoke
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-macos-universal
+          path: dist/*.zip
+          if-no-files-found: error
+          overwrite: true
+
+  macos-intel:
+    needs: macos
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-macos-universal
+          path: dist
+      - name: Launch the released universal binary on Intel
+        shell: bash
+        run: |
+          test "$(uname -m)" = x86_64
+          archives=(dist/TTA-Classroom-*-macos-universal.zip)
+          test "${#archives[@]}" = 1
+          python3 ci/package.py check-macos --archive "${archives[0]}" --smoke
+
+  publish:
+    needs: [source, windows, macos, macos-intel]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: artifacts
+      - name: Verify packages and publish the completed draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir dist
+          for archive in artifacts/release-*/*.zip; do
+            name="${archive##*/}"
+            test ! -e "dist/$name"
+            cp "$archive" "dist/$name"
+          done
+          python3 ci/publish.py --publish dist
