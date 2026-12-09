@@ -14,22 +14,50 @@ use std::{
 const CATALOG: &str = "https://pilot.thetechacademy.net/ct183/classroom/library.json";
 const VERSIONED_CATALOG: &str = "https://pilot.thetechacademy.net/ct183/classroom/library-v3.json";
 const MAX_CATALOG: u64 = 32_768;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const OPENCODE_VENDOR: &str = "Anomaly Innovations, Inc https://anoma.ly/";
-#[cfg(windows)]
-fn vendor_asset() -> (&'static str, &'static str) {
-    if cfg!(target_arch = "aarch64") {
-        (
-            "arm64",
-            "d7bfb1f8585369ed9c9f364caef70b63f36746125e97480a21f33a1aa3955be9",
-        )
-    } else {
-        (
-            "x64",
-            "20f979e4451d8cf7077875a6dcb88c0b73b3083636ff5ef9d3902ed97abde75d",
-        )
-    }
+#[cfg(any(windows, test))]
+struct VendorInstaller {
+    version: &'static str,
+    extension: &'static str,
+    url: &'static str,
+    sha256: &'static str,
+    publishers: &'static [&'static str],
 }
+
+#[cfg(any(windows, test))]
+fn vendor_installer(id: &str, arm64: bool) -> Option<VendorInstaller> {
+    // Immutable upstream bytes, selected by built-in ID and the native target.
+    // OpenCode and Arduino are pinned to upstream release asset digests.
+    // VS Code uses Microsoft's stable updater digests. Blender uses the reviewed
+    // WinGet installer manifest for the downloads at download.blender.org.
+    let (version, extension, url, sha256, publishers): (_, _, _, _, &[_]) = match (id, arm64) {
+        ("opencode", false) => ("2.4.6", "exe",
+            "https://github.com/anomalyco/opencode/releases/download/v2.4.6/opencode-desktop-win-x64.exe",
+            "20f979e4451d8cf7077875a6dcb88c0b73b3083636ff5ef9d3902ed97abde75d", &[OPENCODE_VENDOR]),
+        ("opencode", true) => ("2.4.6", "exe",
+            "https://github.com/anomalyco/opencode/releases/download/v2.4.6/opencode-desktop-win-arm64.exe",
+            "d7bfb1f8585369ed9c9f364caef70b63f36746125e97480a21f33a1aa3955be9", &[OPENCODE_VENDOR]),
+        ("vscode", false) => ("1.149.1", "exe",
+            "https://vscode.download.prss.microsoft.com/dbazure/download/stable/b26542a094470aaf60ce086474e7ff20588b3d0f/VSCodeUserSetup-x64-1.149.1.exe",
+            "b79b0a2c05ec3a32b1eaf6b94a8f0ba993570bf1549a856b36b8eb913f559f0b", &["Microsoft Corporation"]),
+        ("vscode", true) => ("1.149.1", "exe",
+            "https://vscode.download.prss.microsoft.com/dbazure/download/stable/b26542a094470aaf60ce086474e7ff20588b3d0f/VSCodeUserSetup-arm64-1.149.1.exe",
+            "94d1b4ed2f57f4af27077871031ff5c461e519dbd7f5e0b3f62accb808dfcc0c", &["Microsoft Corporation"]),
+        ("blender", false) => ("5.3.0", "msi",
+            "https://download.blender.org/release/Blender5.3/blender-5.3.0-windows-x64.msi",
+            "3ff4ec8a488be1148aa2bdb2cb229be21b8050e75931da617934cac254dd726c", &["Blender Foundation", "Stichting Blender Foundation"]),
+        ("blender", true) => ("5.3.0", "msi",
+            "https://download.blender.org/release/Blender5.3/blender-5.3.0-windows-arm64.msi",
+            "82bf9c0057e288c44d066c201abe2ea1278d1ebe5df6cfd54571fca14dba27de", &["Blender Foundation", "Stichting Blender Foundation"]),
+        ("arduino", false) => ("2.3.11", "exe",
+            "https://github.com/arduino/arduino-ide/releases/download/2.3.11/arduino-ide_2.3.11_Windows_64bit.exe",
+            "7a7f471522a1a278553bd5d233f0d7155c2ac5b3aa8f88dee2b4acb9a9bb56f0", &["Arduino SA"]),
+        _ => return None,
+    };
+    Some(VendorInstaller { version, extension, url, sha256, publishers })
+}
+
 const OPENCODE_DESKTOP_SHAS: &[&str] = &[
     "96960f35ac70be5d520c14fc0cd6c57d568eb36ac05b3d3c809b9b0a5ca85f18",
     "110d4f4c4cdfaa8950aa55cf8c95ab1e777cc681b3ebe5ca9feeddff7eefbf2b",
@@ -85,7 +113,7 @@ const BUILT_INS: &[BuiltIn] = &[
         publisher_url: "https://www.arduino.cc/en/software/",
         winget: Some("ArduinoSA.IDE.stable"),
         names: &["Arduino IDE.exe", "arduino.exe"],
-        directories: &["Arduino IDE", "Arduino", "Programs/Arduino IDE"],
+        directories: &["Arduino IDE", "arduino-ide", "Arduino", "Programs/Arduino IDE", "Programs/arduino-ide"],
     },
     BuiltIn {
         id: "processing",
@@ -284,7 +312,7 @@ fn parse_catalog(raw: &[u8], version: u8) -> Result<Vec<Listing>, String> {
             Listing {
                 id: app.id,
                 title: app.title,
-                description: "Teacher-assigned app".into(),
+                description: "School-approved app".into(),
                 publisher_url: app.publisher_url,
                 windows_version: None,
                 macos_version: None,
@@ -351,18 +379,23 @@ fn fetch_catalog(url: &str, version: u8) -> Result<Vec<Listing>, String> {
     parse_catalog(&data, version)
 }
 
-pub fn assigned_entries(device: &crate::identity::NativeDevice) -> Result<Vec<Listing>, String> {
-    if device.role() == crate::identity::Role::Staff {
-        return fetch_catalog(VERSIONED_CATALOG, 3);
-    }
-    let value = device.request("library", None, None).map_err(|error| error.message)?;
-    let bytes = serde_json::to_vec(&value).map_err(|_| "The school app catalogue could not be read.")?;
-    parse_catalog(&bytes, 3)
+pub fn store_entries(device: &crate::identity::NativeDevice) -> Result<Vec<Listing>, String> {
+    store_entries_with(device, || fetch_catalog(VERSIONED_CATALOG, 3))
 }
 
-pub fn refresh_assigned_listing(device: &crate::identity::NativeDevice, old: &Listing) -> Result<Listing, String> {
-    assigned_entries(device)?.into_iter().find(|candidate| candidate == old)
-        .ok_or_else(|| "The teacher changed or removed this app. Refresh and choose again.".into())
+fn store_entries_with(device: &crate::identity::NativeDevice,
+                      fetch: impl FnOnce() -> Result<Vec<Listing>, String>) -> Result<Vec<Listing>, String> {
+    // The original launcher allowed both enrolled roles to use enabled public Store
+    // entries only after the role-specific project endpoint authenticated the device.
+    crate::coding::projects(device)?;
+    let entries = fetch()?;
+    if !device.active() { return Err("Sign in again.".into()); }
+    Ok(entries)
+}
+
+pub fn refresh_store_listing(device: &crate::identity::NativeDevice, old: &Listing) -> Result<Listing, String> {
+    store_entries(device)?.into_iter().find(|candidate| candidate == old)
+        .ok_or_else(|| "The school changed or removed this app. Refresh and choose again.".into())
 }
 
 pub fn preview_entries() -> Vec<Listing> {
@@ -481,6 +514,102 @@ mod windows {
     #[link(name = "Kernel32")]
     extern "system" {
         fn GetDriveTypeW(root: *const u16) -> u32;
+        fn GetCurrentProcess() -> Handle;
+        fn IsWow64Process2(process: Handle, process_machine: *mut u16, native_machine: *mut u16) -> i32;
+        fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
+        fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    pub(super) fn native_arm64() -> bool {
+        let mut process_machine = 0;
+        let mut native_machine = 0;
+        if unsafe { IsWow64Process2(GetCurrentProcess(), &mut process_machine, &mut native_machine) } != 0 {
+            native_machine == 0xaa64
+        } else {
+            cfg!(target_arch = "aarch64")
+        }
+    }
+
+    #[repr(C)]
+    struct ShellExecuteInfo {
+        size: u32,
+        mask: u32,
+        window: Handle,
+        verb: *const u16,
+        file: *const u16,
+        parameters: *const u16,
+        directory: *const u16,
+        show: i32,
+        instance: Handle,
+        id_list: Handle,
+        class: *const u16,
+        class_key: Handle,
+        hot_key: u32,
+        icon_or_monitor: Handle,
+        process: Handle,
+    }
+
+    #[link(name = "Shell32")]
+    extern "system" {
+        fn ShellExecuteExW(info: *mut ShellExecuteInfo) -> i32;
+    }
+
+    #[link(name = "Ole32")]
+    extern "system" {
+        fn CoInitializeEx(reserved: Handle, concurrency: u32) -> i32;
+        fn CoUninitialize();
+    }
+
+    // Use the ordinary Explorer path so Windows sees Zone.Identifier and can
+    // enforce Attachment Manager, SmartScreen, App Control and UAC decisions.
+    pub(super) fn launch_installer(path: &Path, directory: &Path) -> (InstallerStep, bool) {
+        use std::{mem::size_of, os::windows::ffi::OsStrExt, ptr::null_mut};
+        let file: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let directory: Vec<u16> = directory.as_os_str().encode_wide().chain([0]).collect();
+        let verb: Vec<u16> = "open".encode_utf16().chain([0]).collect();
+        let mut info: ShellExecuteInfo = unsafe { std::mem::zeroed() };
+        info.size = size_of::<ShellExecuteInfo>() as u32;
+        info.mask = 0x00000040 | 0x00000100; // NOCLOSEPROCESS | NOASYNC; leave zone checks enabled.
+        info.verb = verb.as_ptr();
+        info.file = file.as_ptr();
+        info.directory = directory.as_ptr();
+        info.show = 1;
+        if unsafe { CoInitializeEx(null_mut(), 0x6) } < 0 {
+            return (InstallerStep::Manual, true);
+        }
+        let launched = unsafe { ShellExecuteExW(&mut info) } != 0;
+        let error = io::Error::last_os_error();
+        unsafe { CoUninitialize(); }
+        if !launched {
+            let outcome = match error.raw_os_error() {
+                Some(1223) => InstallerStep::Cancelled,
+                Some(5 | 1260 | 577) => InstallerStep::Blocked,
+                _ => InstallerStep::Manual,
+            };
+            return (outcome, true);
+        }
+        if info.process.is_null() {
+            return (InstallerStep::Completed, false);
+        }
+        let mut code = 0;
+        let reliable = unsafe {
+            let finished = WaitForSingleObject(info.process, u32::MAX) == 0;
+            let read = GetExitCodeProcess(info.process, &mut code) != 0;
+            CloseHandle(info.process);
+            finished && read
+        };
+        if reliable {
+            (match code {
+                0 | 1641 | 3010 => InstallerStep::Completed,
+                5 | 1260 | 577 => InstallerStep::Blocked,
+                other => winget_outcome(Some(other as i32)),
+            }, true)
+        } else {
+            // The launched process may still need the staged file. Do not
+            // trigger another installer or remove the file when no handle can confirm.
+            (InstallerStep::Completed, false)
+        }
     }
     #[link(name = "Advapi32")]
     extern "system" {
@@ -1020,24 +1149,54 @@ pub fn update_publisher(app: &Listing) -> &str {
     else { &app.publisher_url }
 }
 
-pub fn can_winget(app: &Listing) -> bool {
+#[cfg(test)]
+fn can_winget(app: &Listing) -> bool {
     builtin(&app.id).and_then(|item| item.winget).is_some()
 }
 
-pub fn get_app(app: &Listing) -> Result<bool, String> {
-    #[cfg(windows)]
-    {
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstallerStep {
+    Completed,
+    Unavailable,
+    Cancelled,
+    Manual,
+    Blocked,
+}
+
+#[cfg(any(windows, test))]
+fn winget_outcome(code: Option<i32>) -> InstallerStep {
+    match code.map(|value| value as u32) {
+        Some(0 | 0x8a150061) => InstallerStep::Completed,
+        Some(1223 | 1602 | 0x800704c7 | 0x8a150005 | 0x8a15010c | 0x8a150077 | 0x8a150041 | 0x8a150046) => InstallerStep::Cancelled,
+        // An OS/organization prohibition or vendor integrity failure must never
+        // trigger a second install method.
+        Some(5 | 1260 | 577 | 0x80070005 | 0x800704ec | 0x80070241 | 0x8a15000a | 0x8a150011 | 0x8a15001a | 0x8a15001b | 0x8a15001c |
+            0x8a15002d | 0x8a15002e | 0x8a15003a | 0x8a15003f | 0x8a150056 |
+            0x8a15005e | 0x8a150060 | 0x8a15008d | 0x8a150086) => InstallerStep::Blocked,
+        Some(0x8a150010 | 0x8a150014 | 0x8a150015 | 0x8a150017 | 0x8a150045 | 0x8a15006d) =>
+            InstallerStep::Unavailable,
+        _ => InstallerStep::Manual,
+    }
+}
+
+#[cfg(windows)]
+fn get_app(app: &Listing) -> InstallerStep {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
         let Some(id) = builtin(&app.id).and_then(|item| item.winget) else {
-            return Ok(false);
+            return InstallerStep::Unavailable;
         };
         let Some(local) = env::var_os("LOCALAPPDATA") else {
-            return Ok(false);
+            return InstallerStep::Unavailable;
         };
         let runner = Path::new(&local).join("Microsoft/WindowsApps/winget.exe");
         if !runner.is_absolute() {
-            return Ok(false);
+            return InstallerStep::Unavailable;
         }
         let mut command = Command::new(runner);
+        command.creation_flags(0x08000000) // CREATE_NO_WINDOW; installer UI and UAC remain available.
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         command.args([
             "install",
             "--id",
@@ -1055,72 +1214,122 @@ pub fn get_app(app: &Listing) -> Result<bool, String> {
                 "--scope",
                 "user",
                 "--architecture",
-                vendor_asset().0,
+                if windows::native_arm64() { "arm64" } else { "x64" },
             ]);
         }
-        Ok(command.status().is_ok_and(|status| status.success()))
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = app;
-        Ok(false)
+        match command.status() {
+            Ok(status) => winget_outcome(status.code()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => InstallerStep::Unavailable,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => InstallerStep::Blocked,
+            Err(_) => InstallerStep::Manual,
+        }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+pub enum InstallResult<T> {
+    Installed(T),
+    Publisher,
+    Locate,
+    Cancelled,
+    Blocked,
+}
+
+#[cfg(any(windows, test))]
+fn install_sequence<T>(
+    manager: InstallerStep,
+    direct: impl FnOnce() -> Result<InstallerStep, String>,
+    mut rediscover: impl FnMut() -> Option<T>,
+) -> Result<InstallResult<T>, String> {
+    if manager == InstallerStep::Blocked { return Ok(InstallResult::Blocked); }
+    if manager == InstallerStep::Cancelled { return Ok(InstallResult::Cancelled); }
+    if let Some(app) = rediscover() { return Ok(InstallResult::Installed(app)); }
+    match manager {
+        InstallerStep::Completed => Ok(InstallResult::Locate),
+        InstallerStep::Unavailable => {
+            let outcome = direct()?;
+            if outcome == InstallerStep::Blocked { return Ok(InstallResult::Blocked); }
+            if outcome == InstallerStep::Cancelled { return Ok(InstallResult::Cancelled); }
+            if let Some(app) = rediscover() { return Ok(InstallResult::Installed(app)); }
+            Ok(if outcome == InstallerStep::Completed { InstallResult::Locate } else { InstallResult::Publisher })
+        }
+        _ => Ok(InstallResult::Publisher),
     }
 }
 
-// The only automatic vendor download is the pinned immutable official architecture-matched asset.
-// The caller separately obtains user confirmation before invoking this function.
 #[cfg(windows)]
-pub fn verified_opencode_installer() -> Result<bool, String> {
+pub fn install_windows_app(
+    app: &Listing,
+    phase: impl Fn(&'static str),
+    still_signed_in: impl Fn() -> bool,
+) -> Result<InstallResult<AppStatus>, String> {
+    if !still_signed_in() { return Ok(InstallResult::Cancelled); }
+    phase("Installing with Windows Package Manager…");
+    let manager = get_app(app);
+    install_sequence(manager, || {
+        if !still_signed_in() { return Ok(InstallerStep::Cancelled); }
+        let Some(asset) = vendor_installer(&app.id, windows::native_arm64())
+            .filter(|asset| !has_newer(Some(asset.version), app.windows_version.as_deref()))
+            else { return Ok(InstallerStep::Unavailable); };
+        phase("Verifying and opening the official publisher installer…");
+        verified_vendor_installer(asset, &still_signed_in)
+    }, || {
+        let found = app_status(app);
+        found.path.is_some().then_some(found)
+    })
+}
+
+// Only exact, architecture-specific, verified vendor binaries reach Explorer.
+#[cfg(windows)]
+fn verified_vendor_installer(asset: VendorInstaller, still_signed_in: impl Fn() -> bool) -> Result<InstallerStep, String> {
     use std::io::Write;
-    let mut suffix = [0u8; 16];
-    getrandom::getrandom(&mut suffix)
+    const MAX_BYTES: u64 = 450 * 1024 * 1024;
+    let dir = tempfile::Builder::new().prefix("tta-classroom-install-").tempdir()
         .map_err(|_| "Could not create a private installer directory.")?;
-    let id: String = suffix.iter().map(|byte| format!("{byte:02x}")).collect();
-    let dir = env::temp_dir().join(format!("tta-opencode-{id}"));
-    fs::create_dir(&dir).map_err(|_| "Could not create a private installer directory.")?;
-    let target = dir.join("OpenCode-Setup.exe");
-    let attempt = (|| {
-        let (architecture, digest) = vendor_asset();
-        let url = format!("https://github.com/anomalyco/opencode/releases/download/v2.4.6/opencode-desktop-win-{architecture}.exe");
-        let response = trusted_agent(Duration::from_secs(240), 5)?
-            .get(&url)
-            .call()
-            .map_err(|_| "The official installer could not be downloaded.")?;
-        let mut input = response.into_reader().take(350 * 1024 * 1024 + 1);
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&target)
-            .map_err(|_| "The installer download could not be saved.")?;
-        let size = io::copy(&mut input, &mut file)
-            .map_err(|_| "The installer download did not complete.")?;
-        file.flush()
-            .map_err(|_| "The installer download did not complete.")?;
-        drop(file);
-        if size > 350 * 1024 * 1024 {
-            return Err("The installer exceeded the expected download size.".into());
-        }
-        pinned_file(&target, &[digest])?;
-        fs::write(
-            format!("{}:Zone.Identifier", target.display()),
-            "[ZoneTransfer]\r\nZoneId=3\r\n",
-        )
+    let target = dir.path().join(format!("Classroom-Setup.{}", asset.extension));
+    let response = match trusted_agent(Duration::from_secs(240), 5)?.get(asset.url).call() {
+        Ok(response) => response,
+        Err(_) => return Ok(InstallerStep::Unavailable),
+    };
+    let mut input = response.into_reader().take(MAX_BYTES + 1);
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&target)
+        .map_err(|_| "The installer download could not be saved.")?;
+    let size = io::copy(&mut input, &mut file).map_err(|_| "The installer download did not complete.")?;
+    file.flush().map_err(|_| "The installer download did not complete.")?;
+    drop(file);
+    if size > MAX_BYTES { return Err("The installer exceeded the expected download size.".into()); }
+    pinned_file(&target, &[asset.sha256]).map_err(|_| "The publisher installer did not match its published SHA-256.")?;
+    fs::write(format!("{}:Zone.Identifier", target.display()), "[ZoneTransfer]\r\nZoneId=3\r\n")
         .map_err(|_| "Windows did not preserve the installer’s internet provenance.")?;
-        if !windows::authenticode(&target, OPENCODE_VENDOR) {
-            return Err("Windows did not validate the official installer signature.".into());
-        }
-        Command::new(&target)
-            .current_dir(&dir)
-            .status()
-            .map(|code| code.success())
-            .map_err(|_| "Windows could not start the verified installer.".into())
-    })();
-    let _ = fs::remove_dir_all(dir);
-    attempt
+    if !asset.publishers.iter().any(|publisher| windows::authenticode(&target, publisher)) {
+        return Err("Windows did not validate the official installer’s publisher signature.".into());
+    }
+    if !still_signed_in() { return Ok(InstallerStep::Cancelled); }
+    let (outcome, can_clean) = windows::launch_installer(&target, dir.path());
+    if !can_clean { let _ = dir.keep(); }
+    Ok(outcome)
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn verified_roles_can_browse_seventh_store_title_but_revoked_device_cannot() {
+        for role in [crate::identity::Role::Student, crate::identity::Role::Staff] {
+            let device = crate::identity::fixture_portal(role, |op, _| {
+                assert_eq!(op, "projects");
+                Ok(serde_json::json!({"projects":[]}))
+            });
+            assert_eq!(store_entries_with(&device, || Ok(preview_entries())).unwrap().len(), 7);
+            let denied = crate::identity::fixture_portal(role, |op, _| {
+                assert_eq!(op, "projects");
+                Err(crate::identity::ApiError { status: Some(401), message: "Revoked".into(), retry_after: None })
+            });
+            assert!(store_entries_with(&denied, || panic!("No fetch after denied identity")).is_err());
+            assert!(!denied.active());
+        }
+    }
+
     use super::*;
     use serde_json::json;
 
@@ -1132,12 +1341,17 @@ mod tests {
     #[test]
     #[ignore = "read-only public HTTPS smoke; requires network"]
     fn live_catalogue_https() {
-        let rows = entries().unwrap();
-        assert!(rows.iter().any(|row| row.id == "opencode"));
-        println!(
-            "{} approved titles from the live CT-183 catalogue",
-            rows.len()
-        );
+        let staff = crate::identity::fixture_portal(crate::identity::Role::Staff, |op, _| {
+            assert_eq!(op, "projects");
+            Ok(json!({"projects":[]}))
+        });
+        let student = crate::identity::fixture_portal(crate::identity::Role::Student, |op, _| {
+            assert_eq!(op, "projects");
+            Ok(json!({"projects":[]}))
+        });
+        let rows = store_entries(&staff).unwrap();
+        assert_eq!(rows, store_entries(&student).unwrap());
+        println!("The same {} live Store titles reached both role fixtures.", rows.len());
     }
 
     #[test]
@@ -1174,7 +1388,7 @@ mod tests {
     }
 
     #[test]
-    fn authenticated_student_catalogue_preserves_assignment_and_local_only_actions() {
+    fn versioned_store_supports_seventh_local_only_title_for_both_roles() {
         use crate::identity::{fixture_portal, Role};
         let mut doc = sample();
         doc["version"] = 3.into();
@@ -1184,22 +1398,20 @@ mod tests {
             "id": "custom-0123456789abcdef0123456789abcdef", "title":"Krita",
             "publisher_url":"https://krita.org/en/", "enabled":true
         }));
-        let first = fixture_portal(Role::Student, move |operation, data| {
-            assert_eq!(operation, "library");
-            assert!(data.is_none());
-            Ok(doc.clone())
-        });
-        let all = assigned_entries(&first).unwrap();
-        assert_eq!(all.len(), 7);
-        assert_eq!(all[0].windows_version.as_deref(), Some("2.4.10"));
-        assert_eq!(all[0].macos_version.as_deref(), Some("2.4.8"));
-        assert_eq!(all.iter().filter(|entry| matches_search(entry, "KRITA")).count(), 1);
-        assert!(refresh_assigned_listing(&first, &all[6]).is_ok());
-        let other = fixture_portal(Role::Student, |_, _| Ok(json!({"version":3,"apps":[]})));
-        assert!(assigned_entries(&other).unwrap().is_empty());
-        assert!(refresh_assigned_listing(&other, &all[6]).is_err());
-        assert!(!can_winget(&all[6]));
-        assert_eq!(all[6].publisher_url, "https://krita.org/en/");
+        let wire = doc.to_string();
+        for role in [Role::Staff, Role::Student] {
+            let session = fixture_portal(role, |operation, _| {
+                assert_eq!(operation, "projects");
+                Ok(json!({"projects":[]}))
+            });
+            let entries = store_entries_with(&session, || parse_catalog(wire.as_bytes(), 3)).unwrap();
+            assert_eq!(entries.len(), 7);
+            assert_eq!(entries[0].windows_version.as_deref(), Some("2.4.10"));
+            assert_eq!(entries[0].macos_version.as_deref(), Some("2.4.8"));
+            assert_eq!(entries.iter().filter(|entry| matches_search(entry, "KRITA")).count(), 1);
+            assert!(!can_winget(&entries[6]));
+            assert_eq!(entries[6].publisher_url, "https://krita.org/en/");
+        }
     }
 
     #[test]
@@ -1261,6 +1473,65 @@ mod tests {
         header[87] = 0;
         header[156] = 1;
         assert!(verify_windows_pe(Cursor::new(header)).is_err());
+    }
+
+    #[test]
+    fn direct_windows_installers_are_pinned_to_real_builtin_architecture_and_publisher() {
+        for app in ["opencode", "vscode", "blender", "arduino"] {
+            let x64 = vendor_installer(app, false).unwrap();
+            assert_eq!(x64.sha256.len(), 64);
+            assert!(x64.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()));
+            assert!(!x64.publishers.is_empty());
+            assert!(x64.url.starts_with("https://") && x64.url.ends_with(x64.extension));
+            assert!(has_newer(Some(x64.version), Some("99.0.0")));
+            if let Some(arm64) = vendor_installer(app, true) {
+                assert_ne!(arm64.sha256, x64.sha256);
+                assert!(arm64.url.contains("arm64"));
+            } else {
+                assert_eq!(app, "arduino");
+            }
+        }
+        for app in ["godot", "processing", "custom-title"] {
+            assert!(vendor_installer(app, false).is_none());
+            assert!(vendor_installer(app, true).is_none());
+        }
+    }
+
+    #[test]
+    fn windows_setup_requires_a_detected_application_after_the_install_attempt() {
+        let never_called = || -> Result<InstallerStep, String> { panic!("should not run another installer") };
+        assert_eq!(install_sequence(winget_outcome(Some(0)), never_called, || Some("Blender")).unwrap(),
+            InstallResult::Installed("Blender"));
+        assert_eq!(install_sequence(InstallerStep::Completed, never_called, || None::<&str>).unwrap(),
+            InstallResult::Locate);
+        let mut probes = 0;
+        let fallback = install_sequence(winget_outcome(Some(0x8a150010u32 as i32)),
+            || Ok(InstallerStep::Completed), || {
+                probes += 1;
+                (probes == 2).then_some("OpenCode")
+            }).unwrap();
+        assert_eq!(fallback, InstallResult::Installed("OpenCode"));
+        assert_eq!(install_sequence(InstallerStep::Unavailable, || Ok(InstallerStep::Unavailable), || None::<&str>).unwrap(),
+            InstallResult::Publisher);
+    }
+
+    #[test]
+    fn cancellation_and_integrity_denial_never_switch_to_another_installer() {
+        for (raw_code, expected) in [
+            (0x8a150005u32, InstallResult::Cancelled),
+            (0x8a15010c, InstallResult::Cancelled),
+            (0x8a150011, InstallResult::Blocked),
+            (0x8a15003a, InstallResult::Blocked),
+            (0x800704ec, InstallResult::Blocked),
+            (0x8a150041, InstallResult::Cancelled),
+        ] {
+            assert_eq!(install_sequence(winget_outcome(Some(raw_code as i32)),
+                || panic!("fallback may not run"), || -> Option<()> { panic!("no application may be added") }).unwrap(),
+                expected);
+        }
+        assert_eq!(install_sequence(InstallerStep::Unavailable, || Ok(InstallerStep::Cancelled), || None::<()>).unwrap(),
+            InstallResult::Cancelled);
+        assert!(install_sequence(InstallerStep::Unavailable, || Err("Invalid signer".into()), || None::<()>).is_err());
     }
 
     #[test]

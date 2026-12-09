@@ -8,9 +8,17 @@ These GitHub preview packages use unsigned Windows executables and an ad-hoc-sig
 
 ## Using the app library
 
-Sign in with your enrolled Google account. Search by app name or purpose. Students see the selection their teacher saved for their account once the school enables assignments. Open an installed app from its library entry. When the school has verified a newer release for your operating system, **Update** appears separately. An unknown version leaves the installed app available.
+Sign in with your enrolled Google account and open **TTA Store**. Staff and students browse the same catalogue maintained by the school owner. Search by app name or purpose. Install a title or select its existing installation to add it to **My Library**. A new account starts with an empty Library. A remembered private-device account can reopen its saved apps. On a shared computer, sign out to clear the session. The Account panel shows the student’s name and ID when the school has supplied verified values.
+
+**Open** starts an installed app. **Update** appears separately when Classroom can verify that a newer version exists for your operating system. An unknown version leaves the installed app available.
+
+On Windows, **Install** first tries WinGet when the app has a supported package. If that package is unavailable, Classroom can verify a publisher installer for OpenCode, VS Code or Blender on x64 and ARM64, and Arduino IDE on x64. Other titles offer their approved publisher page. Cancelling or a Windows security block stops the attempt.
 
 For the TTA coding connection, select **OpenCode → Coding workspace…**, then choose your approved workspace and local project folder. Plain **Open** starts the installed editor.
+
+## Managing the school Store
+
+Sign in to the pilot with the catalogue owner’s enrolled Google account. Choose **Manage classroom apps**, enter an app’s display name and its official HTTPS publisher page, then choose **Publish app**. Staff and students can refresh TTA Store to see the same enabled title. Use **Disable** to hide it or **Edit or remove** to change a custom title. Publishing a title does not install it on anyone’s computer. [Manage classroom apps](https://pilot.thetechacademy.net/ct183/access/owner/classroom/)
 
 ## Build and test from source
 

@@ -4,7 +4,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     path::PathBuf,
-    sync::{atomic::{AtomicBool, Ordering}, Mutex},
+    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -48,7 +48,7 @@ pub struct NativeDevice {
     seat: String,
     remember: bool,
     authorization: Mutex<Option<Authorization>>,
-    signed_out: AtomicBool,
+    signed_out: Arc<AtomicBool>,
     #[cfg(test)]
     requests: Option<Box<dyn Fn(&str, Option<Value>) -> Result<Value, ApiError> + Send + Sync>>,
 }
@@ -57,6 +57,7 @@ impl NativeDevice {
     pub fn role(&self) -> Role { self.role }
     pub fn seat(&self) -> &str { &self.seat }
     pub fn remembered(&self) -> bool { self.remember }
+    pub(crate) fn session_end_marker(&self) -> Arc<AtomicBool> { Arc::clone(&self.signed_out) }
     pub(crate) fn active(&self) -> bool { !self.signed_out.load(Ordering::Acquire) }
 
     pub(crate) fn request(
@@ -67,7 +68,18 @@ impl NativeDevice {
     ) -> Result<Value, ApiError> {
         if !self.active() { return Err(ApiError::local("Sign in again.")); }
         #[cfg(test)]
-        if let Some(requests) = &self.requests { return requests(operation,data); }
+        if let Some(requests) = &self.requests {
+            return self.finish_request(requests(operation, data));
+        }
+        self.finish_request(self.request_inner(operation, data, idempotency))
+    }
+
+    fn request_inner(
+        &self,
+        operation: &str,
+        data: Option<Value>,
+        idempotency: Option<&str>,
+    ) -> Result<Value, ApiError> {
         let token = {
             let mut active = self.authorization.lock().map_err(|_| ApiError::local("Sign in again."))?;
             if !self.active() { return Err(ApiError::local("Sign in again.")); }
@@ -90,14 +102,53 @@ impl NativeDevice {
             auth.api.clone()
         };
 
-        if !matches!(operation, "projects" | "inference" | "action" | "usage" | "library") {
+        if !matches!(operation, "projects" | "inference" | "action" | "usage" | "profile") {
             return Err(ApiError::local("This Classroom request is unsupported."));
         }
         portal(
             &format!("{}project-api/{operation}", self.role.prefix()),
-            data, Some(&token), idempotency, if operation == "library" { 32_768 } else { 1_048_576 },
+            data, Some(&token), idempotency, if operation == "profile" { 32_768 } else { 1_048_576 },
         )
     }
+
+    fn finish_request(&self, response: Result<Value, ApiError>) -> Result<Value, ApiError> {
+        if response.as_ref().err().is_some_and(|error| matches!(error.status, Some(401 | 410))) {
+            self.signed_out.store(true, Ordering::Release);
+        }
+        if response.is_ok() && !self.active() { return Err(ApiError::local("Sign in again.")); }
+        response
+    }
+
+    pub fn profile(&self) -> Result<AccountProfile, String> {
+        let data = self.request("profile", None, None).map_err(|err| err.message)?;
+        let packet: ProfilePacket = serde_json::from_value(data)
+            .map_err(|_| "The portal returned an invalid account profile.")?;
+        if packet.version != 1 || packet.role != self.role.name() || packet.seat != self.seat ||
+            packet.display_name.as_deref().is_some_and(|s| s.is_empty() || s.chars().count() > 100 ||
+                s.chars().any(char::is_control) || s.trim() != s) ||
+            packet.student_id.as_deref().is_some_and(|id| self.role != Role::Student ||
+                !id.strip_prefix('S').is_some_and(|raw| (1..=5).contains(&raw.len()) &&
+                    raw.bytes().all(|b| b.is_ascii_digit()))) {
+            return Err("The portal returned an invalid account profile.".into());
+        }
+        Ok(AccountProfile { display_name: packet.display_name, student_id: packet.student_id })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct AccountProfile {
+    pub display_name: Option<String>,
+    pub student_id: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfilePacket {
+    version: u8,
+    role: String,
+    seat: String,
+    display_name: Option<String>,
+    student_id: Option<String>,
 }
 
 fn checked_rotation(seat: &str, previous_device: &str, new: &Packet,
@@ -417,7 +468,7 @@ fn remember_or_revoke(role: Role, refresh: &str) -> Result<(), ApiError> {
 }
 
 fn device_from(role: Role, packet: Packet, remember: bool) -> NativeDevice {
-    NativeDevice { role, seat: packet.seat, remember, authorization: Mutex::new(Some(packet.auth)), signed_out: AtomicBool::new(false),
+    NativeDevice { role, seat: packet.seat, remember, authorization: Mutex::new(Some(packet.auth)), signed_out: Arc::new(AtomicBool::new(false)),
                    #[cfg(test)] requests: None }
 }
 
@@ -426,6 +477,14 @@ pub(crate) fn fixture_portal(role: Role, requests: impl Fn(&str, Option<Value>) 
     let mut instance = fixture(role);
     instance.requests = Some(Box::new(requests));
     instance
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_seat(role: Role, seat: &str, remember: bool) -> NativeDevice {
+    let mut device = fixture_portal(role, |_, _| Ok(json!({"projects":[]})));
+    device.seat = seat.into();
+    device.remember = remember;
+    device
 }
 
 #[cfg(test)]
@@ -511,6 +570,29 @@ pub fn sign_out(identity: &NativeDevice) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn profile_displays_only_returned_authoritative_identity_for_the_same_session() {
+        let student = fixture_portal(Role::Student, |operation, _| {
+            assert_eq!(operation, "profile");
+            Ok(json!({"version":1,"role":"student","seat":"fixture-student",
+                      "display_name":"Synthetic Student","student_id":"S123"}))
+        });
+        assert_eq!(student.profile().unwrap(), AccountProfile {
+            display_name: Some("Synthetic Student".into()), student_id: Some("S123".into()),
+        });
+        let staff = fixture_portal(Role::Staff, |_, _| Ok(json!({
+            "version":1,"role":"staff","seat":"fixture-staff","display_name":null,"student_id":null
+        })));
+        assert_eq!(staff.profile().unwrap(), AccountProfile { display_name:None, student_id:None });
+        let wrong = fixture_portal(Role::Student, |_, _| Ok(json!({
+            "version":1,"role":"student","seat":"other","display_name":"Private","student_id":"S123"
+        })));
+        assert!(wrong.profile().is_err());
+        sign_out(&student).unwrap();
+        assert!(student.profile().is_err());
+    }
+
     use super::*;
 
     #[test]

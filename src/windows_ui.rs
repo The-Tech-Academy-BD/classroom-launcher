@@ -1,10 +1,12 @@
 use crate::{
     coding::{self, Project},
-    identity::{self, NativeDevice},
-    library::{self, AppStatus, Listing},
+    identity::{self, AccountProfile, NativeDevice},
+    library::{self, AppStatus, InstallResult, Listing},
+    personal_library::LibraryState,
 };
 use std::{
     cell::RefCell,
+    collections::HashSet,
     ffi::{c_void, OsString},
     mem::{size_of, zeroed},
     os::windows::ffi::OsStringExt,
@@ -45,7 +47,8 @@ const ID_SHARED: u16 = 19;
 const ID_CHANGELOG: u16 = 20;
 const ID_MODEL: u16 = 21;
 const ID_WORKSPACE: u16 = 22;
-const ID_NEXT_BUILD: u16 = 23;
+const ID_STORE: u16 = 23;
+const ID_LIBRARY: u16 = 26;
 const ID_SEARCH: u16 = 24;
 const ID_CODING: u16 = 25;
 const FIRST_DETAILS: u16 = 130;
@@ -188,10 +191,6 @@ extern "system" {
     fn GetStockObject(index: i32) -> Handle;
     fn SetBkMode(dc: Handle, mode: i32) -> i32;
     fn SetTextColor(dc: Handle, color: u32) -> u32;
-    fn CreatePen(kind: i32, width: i32, color: u32) -> Handle;
-    fn SelectObject(dc: Handle, object: Handle) -> Handle;
-    fn MoveToEx(dc: Handle, x: i32, y: i32, old: *mut Point) -> i32;
-    fn LineTo(dc: Handle, x: i32, y: i32) -> i32;
     fn StretchDIBits(dc: Handle, x: i32, y: i32, width: i32, height: i32,
         source_x: i32, source_y: i32, source_width: i32, source_height: i32,
         pixels: *const u8, bitmap_info: *const u32, use_color: u32, raster_code: u32) -> i32;
@@ -316,21 +315,26 @@ fn pick_application(hwnd: Handle) -> Option<PathBuf> {
     (unsafe { GetOpenFileNameW(&mut info) } != 0).then(|| read_path(&input))
 }
 
+type Catalogue = (Vec<(Listing, AppStatus)>, HashSet<String>, Vec<Project>, Option<AccountProfile>);
+
 enum Event {
-    Catalogue(Result<(Vec<(Listing, AppStatus)>, Vec<Project>), String>),
-    SignedIn(Result<Option<(NativeDevice, Vec<Project>)>, String>),
+    Catalogue(Option<Session>, Result<Catalogue, String>),
+    SignedIn(Result<Option<(NativeDevice, LibraryState, Vec<Project>)>, String>),
     SignedOut(ResultText),
-    AppReady(Result<(Listing, AppStatus, Vec<Project>, AppAction), String>),
+    AppReady(Session, Result<(Listing, AppStatus, Vec<Project>, AppAction), String>),
     ModelOptions(String, Result<Vec<String>, String>),
-    SetupDone(Listing, Result<bool, String>, bool),
+    SetupPhase(Session, &'static str),
+    SetupDone(Session, Listing, Result<InstallResult<AppStatus>, String>),
     StagePlan(Result<(String, PathBuf, coding::StagePlan), String>),
     Staged(Result<u64, String>),
-    NextBuilt(Result<String, String>),
     EditorStarted,
     Finished(ResultText, bool),
 }
 #[derive(Clone, Copy)]
-enum AppAction { Open, Install, Update, Details, Coding }
+enum AppAction { Open, Add, Install, Update, Details, Coding }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LibraryTab { Store, Library }
 
 struct Window {
     sender: Sender<Event>,
@@ -350,6 +354,11 @@ struct Window {
     hosted_models: Vec<String>,
     folder: Option<(String, PathBuf)>,
     device: Option<Session>,
+    profile: Option<AccountProfile>,
+    library: Option<Arc<LibraryState>>,
+    members: HashSet<String>,
+    tab: LibraryTab,
+    installing: Option<String>,
 }
 thread_local! { static GUI: RefCell<Option<Window>> = const { RefCell::new(None) }; }
 
@@ -375,10 +384,59 @@ impl Window {
             hosted_models: Vec::new(),
             folder: None,
             device: None,
+            profile: None,
+            library: None,
+            members: HashSet::new(),
+            tab: LibraryTab::Store,
+            installing: None,
         }
     }
+    fn is_member(&self, app: &Listing) -> bool {
+        self.members.contains(&app.id)
+    }
     fn visible_entries(&self) -> impl Iterator<Item = &(Listing, AppStatus)> {
-        self.entries.iter().filter(|(app, _)| library::matches_search(app, &self.search))
+        self.entries.iter().filter(|(app, state)| library::matches_search(app, &self.search)
+            && match self.tab {
+                LibraryTab::Store => true,
+                LibraryTab::Library => self.is_member(app) && state.path.is_some(),
+            })
+    }
+    fn choose_tab(&mut self, hwnd: Handle, tab: LibraryTab) {
+        self.tab = tab;
+        self.page = 0;
+        self.search.clear();
+        self.selected_app = None;
+        label(hwnd, ID_SEARCH, "");
+        self.redraw(hwnd);
+    }
+    fn remember_app(&mut self, app: &Listing, status: AppStatus) -> Result<(), String> {
+        let device = self.device.as_ref().ok_or("Sign in before adding an app.")?;
+        let state = self.library.as_ref().ok_or("Your personal Library is unavailable.")?;
+        let path = status.path.as_ref().ok_or("Choose the installed app to add it to your Library.")?;
+        state.remember_detected(device, app, path)?;
+        self.members.insert(app.id.clone());
+        if let Some(entry) = self.entries.iter_mut().find(|(entry, _)| entry.id == app.id) {
+            entry.1 = status;
+        }
+        Ok(())
+    }
+    fn current_device(&self, source: Option<&Session>) -> bool {
+        match (self.device.as_ref(), source) {
+            (Some(current), Some(source)) => Arc::ptr_eq(current, source),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+    fn same_device(&self, device: &Session) -> bool {
+        self.current_device(Some(device)) && device.active()
+    }
+    fn clear_app_access(&mut self) {
+        self.approved = false;
+        self.verified = false;
+        self.members.clear();
+        self.profile = None;
+        self.page = 0;
+        if self.device.is_some() { self.entries.clear(); }
     }
     fn current_app(&self, slot: usize) -> Option<(Listing, AppStatus)> {
         self.visible_entries().nth(self.page * 6 + slot).cloned()
@@ -398,8 +456,22 @@ impl Window {
         enable(hwnd, ID_SIGN_OUT, !self.busy);
         enable(hwnd, ID_REMEMBER, !self.busy);
         enable(hwnd, ID_FOLDER, !self.busy);
-        enable(hwnd, ID_REFRESH, !self.busy);
+        enable(hwnd, ID_REFRESH, !self.busy && self.installing.is_none());
         enable(hwnd, ID_SEARCH, !self.busy);
+        enable(hwnd, ID_STORE, !self.busy && self.tab != LibraryTab::Store);
+        enable(hwnd, ID_LIBRARY, !self.busy && self.tab != LibraryTab::Library);
+        label(hwnd, 1009, match self.tab {
+            LibraryTab::Store => "School-approved apps",
+            LibraryTab::Library => "Personal Library",
+        });
+        let empty_message = match (self.tab, self.device.is_some(), self.search.is_empty()) {
+            (_, _, false) => "No apps match your search.",
+            (LibraryTab::Library, false, _) => "Sign in to see your personal Library.",
+            (LibraryTab::Library, true, _) => "Your Library is empty. Install or add an app from the TTA Store.",
+            _ => "No apps are available from the school for this account.",
+        };
+        label(hwnd, 1010, empty_message);
+        show(hwnd, 1010, visible == 0);
         enable(
             hwnd,
             ID_MODEL,
@@ -416,11 +488,6 @@ impl Window {
             ID_STAGE,
             self.verified && write_grant && !self.busy,
         );
-        let build_grant = selected.as_ref().is_some_and(|project| {
-            project.permissions.contains("read") && project.permissions.contains("build")
-                && self.folder_for(&project.id).is_some()
-        });
-        enable(hwnd, ID_NEXT_BUILD, self.verified && build_grant && !self.busy);
         enable(hwnd, ID_PREV, !self.busy && self.page > 0);
         enable(
             hwnd,
@@ -447,10 +514,11 @@ impl Window {
                 show(hwnd, id, on);
             }
             let usable = on && self.approved && self.verified && !self.busy;
-            show(hwnd, FIRST_GET + slot, app.as_ref().is_some_and(|(_, status)| status.path.is_none()));
+            show(hwnd, FIRST_GET + slot, app.as_ref().is_some_and(|(entry, status)|
+                self.tab != LibraryTab::Library && status.path.is_none() && !self.is_member(entry)));
             show(hwnd, FIRST_UPDATE + slot, app.as_ref().is_some_and(|(_, status)| status.update_available));
             enable(hwnd, FIRST_OPEN + slot, usable);
-            enable(hwnd, FIRST_GET + slot, usable);
+            enable(hwnd, FIRST_GET + slot, usable && self.installing.is_none());
             enable(hwnd, FIRST_UPDATE + slot, usable);
             enable(hwnd, FIRST_DETAILS + slot, on && !self.busy);
             if let Some((app, status)) = app {
@@ -468,26 +536,31 @@ impl Window {
                 let detail = match status.installed_version {
                     Some(version) => format!("Installed · {version}"),
                     None if status.path.is_some() => "Installed · Version unknown".to_owned(),
-                    None => app.description,
+                    None => app.description.clone(),
                 };
                 label(hwnd, 210 + slot, &detail);
-                label(hwnd, FIRST_OPEN + slot, if status.path.is_some() { "Open" } else { "Choose app…" });
+                let member = self.is_member(&app);
+                let action = if member { "Open" } else if status.path.is_some() { "Add to Library" } else { "Locate app…" };
+                let install = if self.installing.as_deref() == Some(&app.id) { "Installing…" } else { "Install" };
+                label(hwnd, FIRST_OPEN + slot, action);
+                label(hwnd, FIRST_GET + slot, install);
             }
         }
         let account = if self.verified {
             self.device
                 .as_ref()
                 .map(|device| {
-                    format!(
-                        "Signed in as {} · {} · {}",
-                        device.role().name(),
-                        device.seat(),
-                        if device.remembered() {
-                            "Private PC"
-                        } else {
-                            "Shared session"
-                        }
-                    )
+                    let role = match device.role() {
+                        identity::Role::Staff => "Staff",
+                        identity::Role::Student => "Student",
+                    };
+                    let mode = if device.remembered() { "Private PC" } else { "Shared session" };
+                    let mut account = self.profile.as_ref().and_then(|value| value.display_name.clone())
+                        .map_or_else(|| role.to_owned(), |name| format!("{name} · {role}"));
+                    if let Some(student_id) = self.profile.as_ref().and_then(|value| value.student_id.as_ref()) {
+                        account.push_str(&format!(" · {student_id}"));
+                    }
+                    format!("{account} · {mode}")
                 })
         } else {
             None
@@ -605,18 +678,31 @@ impl Window {
         self.status(hwnd, "Checking the school’s approved catalogue…");
         self.redraw(hwnd);
         let (tx, device) = (self.sender.clone(), self.device.clone());
+        let member_state = self.library.clone();
         thread::spawn(move || {
             let result = (|| {
-                let (entries, projects) = match device {
-                    Some(device) => (library::assigned_entries(&device)?, account_projects(&device)?),
+                let signed = device.is_some();
+                let (store, projects) = match device.as_ref() {
+                    Some(device) => (library::store_entries(device)?, account_projects(device)?),
                     None => (library::entries()?, vec![]),
                 };
-                Ok((entries.into_iter().map(|entry| {
-                    let status = library::app_status(&entry);
-                    (entry, status)
-                }).collect(), projects))
+                let mut members = HashSet::new();
+                let entries = store.into_iter().map(|app| {
+                    let prior = member_state.as_ref().and_then(|state| state.path(&app));
+                    let status = match prior {
+                        Some(path) => {
+                            members.insert(app.id.clone());
+                            library::status_for_path(&app, Some(path))
+                        }
+                        None if signed => library::app_status(&app),
+                        None => AppStatus::default(),
+                    };
+                    (app, status)
+                }).collect();
+                let profile = device.as_ref().and_then(|device| device.profile().ok());
+                Ok((entries, members, projects, profile))
             })();
-            let _ = tx.send(Event::Catalogue(result));
+            let _ = tx.send(Event::Catalogue(device, result));
         });
     }
     fn sign_in(&mut self, hwnd: Handle, restore: bool) {
@@ -647,7 +733,10 @@ impl Window {
                     return Ok(None);
                 };
                 match coding::projects(&identity) {
-                    Ok(projects) => Ok(Some((identity, projects))),
+                    Ok(projects) => {
+                        let library = LibraryState::open(&identity)?;
+                        Ok(Some((identity, library, projects)))
+                    }
                     Err(error) => {
                         if !identity.remembered() {
                             let _ = identity::sign_out(&identity);
@@ -697,47 +786,58 @@ impl Window {
         );
         self.redraw(hwnd);
         let tx = self.sender.clone();
-        let prior = self.entries.iter().find(|(entry, _)| entry.id == app.id)
-            .and_then(|(_, status)| status.path.clone());
+        let prior = self.library.as_ref().and_then(|state| state.path(&app))
+            .or_else(|| self.entries.iter().find(|(entry, _)| entry.id == app.id)
+                .and_then(|(_, status)| status.path.clone()));
         thread::spawn(move || {
             let result = (|| {
                 let projects = account_projects(&device)?;
-                let app = library::refresh_assigned_listing(&device, &app)?;
+                let app = library::refresh_store_listing(&device, &app)?;
                 let status = if let Some(path) = prior.and_then(|prior| library::safe_executable(&app, &prior).ok()) {
                     library::status_for_path(&app, Some(path))
                 } else { library::app_status(&app) };
                 Ok((app, status, projects, action))
             })();
-            let _ = tx.send(Event::AppReady(result));
+            let _ = tx.send(Event::AppReady(device, result));
         });
     }
-    fn setup(&mut self, hwnd: Handle, app: Listing, vendor: bool) {
-        self.busy = true;
-        self.status(
-            hwnd,
-            if vendor {
-                "Verifying the publisher’s Windows installer…"
-            } else {
-                "Windows Package Manager is working…"
-            },
-        );
-        self.redraw(hwnd);
+    fn setup(&mut self, hwnd: Handle, app: Listing) {
+        if self.installing.is_some() { return; }
+        let Some(device) = self.device.clone() else { return; };
+        self.installing = Some(app.id.clone());
+        self.status(hwnd, &format!("Preparing to install {}…", app.title));
         let tx = self.sender.clone();
-        let Some(device) = self.device.clone() else {
-            return;
-        };
         thread::spawn(move || {
             let result = (|| {
-                account_projects(&device)?;
-                library::refresh_assigned_listing(&device, &app)?;
-                if vendor {
-                    library::verified_opencode_installer()
-                } else {
-                    library::get_app(&app)
-                }
+                let verified = library::refresh_store_listing(&device, &app)?;
+                library::install_windows_app(&verified, |phase| {
+                    let _ = tx.send(Event::SetupPhase(device.clone(), phase));
+                }, || device.active())
             })();
-            let _ = tx.send(Event::SetupDone(app, result, vendor));
+            let _ = tx.send(Event::SetupDone(device, app, result));
         });
+    }
+    fn add_app(&mut self, hwnd: Handle, app: &Listing, found: Option<PathBuf>) {
+        let Some(path) = found.or_else(|| pick_application(hwnd)) else { return; };
+        let result = (|| {
+            let path = library::safe_executable(app, &path)?;
+            if ask(hwnd, &format!("Add {} to Library", app.title),
+                &format!("Add this installed application?
+
+{}", path.display()), 0x124) != 6 {
+                return Ok(false);
+            }
+            self.remember_app(app, library::status_for_path(app, Some(path)))?;
+            Ok::<_, String>(true)
+        })();
+        match result {
+            Ok(true) => {
+                self.choose_tab(hwnd, LibraryTab::Library);
+                self.status(hwnd, &format!("{} added to your Library.", app.title));
+            }
+            Ok(false) => {}
+            Err(error) => self.status(hwnd, &error),
+        }
     }
     fn show_details(hwnd: Handle, app: &Listing, status: &AppStatus) {
         let installed = status.installed_version.as_deref().unwrap_or(if status.path.is_some() { "Unknown version" } else { "Not detected" });
@@ -750,21 +850,6 @@ Published: {published}
 Publisher
 {}", app.description, app.publisher_url), 0x40);
     }
-    fn get(&mut self, hwnd: Handle, app: Listing) {
-        if !library::can_winget(&app) {
-            if let Err(error) = browser(&app.publisher_url) {
-                self.status(hwnd, &error);
-            }
-            return;
-        }
-        match ask(hwnd,&format!("Get {}",app.title),
-            "Yes: try the verified Windows Package Manager entry. No: open the official publisher page. Cancel: keep the library open.",
-            0x123) {
-            6=>self.setup(hwnd,app,false),
-            7=>if let Err(error)=browser(&app.publisher_url) {self.status(hwnd,&error);},
-            _=>{}
-        }
-    }
     fn open(&mut self, hwnd: Handle, app: Listing, path: Option<PathBuf>, coding: bool) {
         if coding && self.editor_open {
             self.status(hwnd, "Return to the current OpenCode window, or close it to open another.");
@@ -776,7 +861,7 @@ Publisher
                 "No installed app was found. Yes: choose an executable on this PC. No: see installation options.",
                 0x123) {
                 6 => {}
-                7 => { self.get(hwnd,app); return; }
+                7 => { self.setup(hwnd,app); return; }
                 _ => return,
             }
         }
@@ -868,34 +953,6 @@ Publisher
             let _ = tx.send(Event::Finished(result, started));
         });
     }
-    fn next_build(&mut self, hwnd: Handle) {
-        let (Some(device), Some(project)) = (self.device.clone(), self.selected_project(hwnd)) else { return; };
-        let Some(folder) = self.folder_for(&project.id) else { return; };
-        if !self.verified || !project.permissions.contains("build") || !project.permissions.contains("read") {
-            return;
-        }
-        let plan = match coding::plan_next_build(&folder) {
-            Ok(plan) => plan,
-            Err(error) => { self.status(hwnd, &error); return; }
-        };
-        let details = format!(
-            "Run a Next.js production build in this local app?\n\n{}\n\nOnly continue if you trust this project. This runs project JavaScript with the installed Node and Next.js packages. Classroom does not install packages or upload files. The project's code can access resources available to your Windows user.",
-            plan.folder.display()
-        );
-        if ask(hwnd, "Run local Next.js production build", &details, 0x124) != 6 { return; }
-        self.busy = true;
-        self.status(hwnd, "Running the confirmed local Next.js production build…");
-        self.redraw(hwnd);
-        let tx = self.sender.clone();
-        thread::spawn(move || {
-            let result = (|| {
-                let _lock = coding::authorize_local_build(&device, &project.id, &folder)?;
-                if !device.active() { return Err("Sign in to this Classroom project again.".into()); }
-                coding::run_next_build(plan)
-            })();
-            let _ = tx.send(Event::NextBuilt(result));
-        });
-    }
     fn review_stage(&mut self, hwnd: Handle) {
         let (Some(device), Some(project)) = (self.device.clone(), self.selected_project(hwnd)) else { return; };
         let Some(folder) = self.folder_for(&project.id) else { return; };
@@ -946,12 +1003,21 @@ Publisher
     }
     fn progress(&mut self, hwnd: Handle) {
         while let Ok(event) = self.receiver.try_recv() {
-            if !matches!(&event, Event::Finished(_, true)) { self.busy = false; }
+            match &event {
+                Event::Catalogue(device, _) if !self.current_device(device.as_ref()) => continue,
+                Event::AppReady(device, _) if !self.current_device(Some(device)) => continue,
+                _ => {}
+            }
+            if !matches!(&event, Event::Finished(_, true) | Event::SetupPhase(..) | Event::SetupDone(..) | Event::ModelOptions(..)) {
+                self.busy = false;
+            }
             match event {
-                Event::Catalogue(Ok((entries, projects))) => {
+                Event::Catalogue(device, Ok((entries, members, projects, profile))) if device.as_ref().is_none_or(|device| device.active()) => {
                     self.approved = true;
                     self.verified = self.device.is_some();
                     self.entries = entries;
+                    self.members = members;
+                    self.profile = profile;
                     self.page = self.page.min(self.visible_entries().count().max(1).div_ceil(6) - 1);
                     self.project_options(hwnd, projects);
                     self.status(
@@ -968,21 +1034,15 @@ Publisher
                         self.load_models(hwnd);
                     }
                 }
-                Event::Catalogue(Err(error)) => {
-                    self.approved = false;
-                    self.verified = false;
-                    if self.device.is_some() {
-                        self.entries.clear();
-                        self.page = 0;
-                    }
-                    self.status(
-                        hwnd,
-                        &format!("{error} App controls stay disabled until Refresh succeeds."),
-                    );
+                Event::Catalogue(_, result) => {
+                    let error = result.err().unwrap_or_else(|| "This Classroom sign-in ended.".into());
+                    self.clear_app_access();
+                    self.status(hwnd, &format!("{error} App controls stay disabled until Refresh succeeds."));
                 }
-                Event::SignedIn(Ok(Some((device, projects)))) => {
+                Event::SignedIn(Ok(Some((device, library, projects)))) => {
                     self.verified = true;
                     self.device = Some(Arc::new(device));
+                    self.library = Some(Arc::new(library));
                     self.project_options(hwnd, projects);
                     self.load_catalogue(hwnd);
                 }
@@ -993,6 +1053,12 @@ Publisher
                 }
                 Event::SignedOut(Ok(())) => {
                     self.device = None;
+                    self.profile = None;
+                    self.library = None;
+                    self.members.clear();
+                    self.tab = LibraryTab::Store;
+                    self.search.clear();
+                    label(hwnd, ID_SEARCH, "");
                     self.verified = false;
                     self.approved = false;
                     self.selected_app = None;
@@ -1014,17 +1080,21 @@ Publisher
                     });
                 }
                 Event::SignedOut(Err(error)) => {
-                    self.verified = false;
+                    self.clear_app_access();
+                    self.library = None;
                     self.status(hwnd, &format!("{error} Local access is closed. Retry Sign out."));
                 }
-                Event::AppReady(Ok((app, status, projects, action))) => {
+                Event::AppReady(device, Ok((app, status, projects, action))) if device.active() => {
                     self.project_options(hwnd, projects);
                     if let Some(entry) = self.entries.iter_mut().find(|(entry, _)| entry.id == app.id) {
                         entry.1 = status.clone();
                     }
+                    if status.path.is_none() { self.members.remove(&app.id); }
                     match action {
-                        AppAction::Install if status.path.is_none() => self.get(hwnd, app),
-                        AppAction::Install | AppAction::Open => self.open(hwnd, app, status.path, false),
+                        AppAction::Install if status.path.is_none() => self.setup(hwnd, app),
+                        AppAction::Add | AppAction::Install => self.add_app(hwnd, &app, status.path),
+                        AppAction::Open if status.path.is_some() => self.open(hwnd, app, status.path, false),
+                        AppAction::Open => self.add_app(hwnd, &app, None),
                         AppAction::Coding => self.open(hwnd, app, status.path, true),
                         AppAction::Details => Self::show_details(hwnd, &app, &status),
                         AppAction::Update if status.update_available => {
@@ -1049,28 +1119,38 @@ Publisher
                         }
                     }
                 }
-                Event::AppReady(Err(error)) => {
-                    self.verified = false;
-                    self.approved = false;
-                    self.status(
-                        hwnd,
-                        &format!("{error} Refresh the catalogue to check access again."),
-                    );
+                Event::AppReady(_, result) => {
+                    let error = result.err().unwrap_or_else(|| "This Classroom sign-in ended.".into());
+                    self.clear_app_access();
+                    self.status(hwnd, &format!("{error} Refresh the catalogue to check access again."));
                 }
-                Event::SetupDone(app, Ok(true), _) => self.status(
-                    hwnd,
-                    &format!("Setup finished. Choose Open to find {}.", app.title),
-                ),
-                Event::SetupDone(app, result, vendor) => {
-                    if let Err(error) = result {
-                        self.status(hwnd, &error);
-                    }
-                    if !vendor && app.id=="opencode" && ask(hwnd,"Official OpenCode installer",
-                        "WinGet could not finish. Download the official OpenCode 2.4.6 installer and verify its hash and signature before opening it?",
-                        0x124)==6 {
-                        self.setup(hwnd,app,true);
-                    } else if ask(hwnd,"Publisher setup","Open the publisher’s website for manual setup?",0x124)==6 {
-                        if let Err(error)=browser(&app.publisher_url) {self.status(hwnd,&error);}
+                Event::SetupPhase(device, phase) => {
+                    if self.same_device(&device) { self.status(hwnd, phase); }
+                }
+                Event::SetupDone(device, app, result) => {
+                    self.installing = None;
+                    if self.same_device(&device) {
+                        match result {
+                            Ok(InstallResult::Installed(status)) => match self.remember_app(&app, status) {
+                                Ok(()) => {
+                                    self.choose_tab(hwnd, LibraryTab::Library);
+                                    self.status(hwnd, &format!("{} installed and added to your Library.", app.title));
+                                }
+                                Err(error) => self.status(hwnd, &error),
+                            },
+                            Ok(InstallResult::Locate) => {
+                                self.status(hwnd, "When setup is complete, choose Locate app to add the installed copy.");
+                            }
+                            Ok(InstallResult::Publisher) => {
+                                if ask(hwnd, "Official publisher",
+                                    "Open the publisher’s website to finish installing? Then use Locate app.", 0x124) == 6 {
+                                    if let Err(error) = browser(&app.publisher_url) { self.status(hwnd, &error); }
+                                }
+                            }
+                            Ok(InstallResult::Cancelled) => self.status(hwnd, "Installation cancelled."),
+                            Ok(InstallResult::Blocked) => self.status(hwnd, "Windows stopped installation for a policy or integrity check."),
+                            Err(error) => self.status(hwnd, &error),
+                        }
                     }
                 }
                 Event::StagePlan(Ok((id, folder, plan))) => {
@@ -1083,13 +1163,6 @@ Publisher
                     hwnd,
                     &format!("Private staging confirmed revision {revision}."),
                 ),
-                Event::NextBuilt(result) => match result {
-                    Ok(summary) => self.status(hwnd, &summary),
-                    Err(error) => {
-                        self.status(hwnd, "The local Next.js production build did not complete.");
-                        ask(hwnd, "Local Next.js build output", &error, 0x40);
-                    }
-                },
                 Event::EditorStarted => {
                     self.editor_open = true;
                     self.status(hwnd, "OpenCode is open. You can still use the Classroom library.");
@@ -1148,7 +1221,7 @@ fn populate(hwnd: Handle) {
     child(
         hwnd,
         "STATIC",
-        &format!("TTA Classroom  /  App library  ·  {}", crate::VERSION),
+        &format!("TTA Classroom  /  TTA Store  ·  {}", crate::VERSION),
         1001,
         191,
         22,
@@ -1301,12 +1374,16 @@ fn populate(hwnd: Handle) {
         29,
         WS_TABSTOP,
     );
-    child(hwnd, "STATIC", "Search apps", 1008, 24, 246, 108, 24, 0);
-    child(hwnd, "EDIT", "", ID_SEARCH, 133, 243, 546, 29, WS_TABSTOP | 0x00800000 | 0x80);
+    child(hwnd, "BUTTON", "TTA Store", ID_STORE, 24, 243, 105, 29, WS_TABSTOP);
+    child(hwnd, "BUTTON", "Library", ID_LIBRARY, 136, 243, 105, 29, WS_TABSTOP);
+    child(hwnd, "STATIC", "Search apps", 1008, 259, 246, 88, 24, 0);
+    child(hwnd, "EDIT", "", ID_SEARCH, 350, 243, 329, 29, WS_TABSTOP | 0x00800000 | 0x80);
+    child(hwnd, "STATIC", "", 1009, 24, 283, 450, 25, 0);
+    child(hwnd, "STATIC", "", 1010, 24, 340, 850, 30, 0);
     child(hwnd, "BUTTON", "Coding workspace…", ID_CODING, 695, 243, 179, 29, WS_TABSTOP);
     for slot in 0..6u16 {
         let x = 24 + 289 * i32::from(slot % 3);
-        let y = 281 + 160 * i32::from(slot / 3);
+        let y = 308 + 146 * i32::from(slot / 3);
         child(hwnd, "STATIC", "", 220 + slot, x + 12, y + 15, 177, 20, 0);
         child(hwnd, "STATIC", "", 200 + slot, x + 12, y + 47, 244, 24, 0);
         child(hwnd, "STATIC", "", 210 + slot, x + 12, y + 78, 250, 36, 0);
@@ -1316,7 +1393,7 @@ fn populate(hwnd: Handle) {
             "Open",
             FIRST_OPEN + slot,
             x + 12,
-            y + 111,
+            y + 102,
             94,
             30,
             WS_TABSTOP,
@@ -1326,7 +1403,7 @@ fn populate(hwnd: Handle) {
             (FIRST_UPDATE, "Update", 111),
             (FIRST_DETAILS, "Details", 186),
         ] {
-            child(hwnd, "BUTTON", caption, id + slot, x + offset, y + 111, 70, 30, WS_TABSTOP);
+            child(hwnd, "BUTTON", caption, id + slot, x + offset, y + 102, 70, 30, WS_TABSTOP);
         }
     }
     child(
@@ -1336,7 +1413,6 @@ fn populate(hwnd: Handle) {
         hwnd, "BUTTON", "Next", ID_NEXT, 142, 610, 108, 28, WS_TABSTOP,
     );
     child(hwnd, "STATIC", "", 1006, 272, 616, 205, 24, 0);
-    child(hwnd, "BUTTON", "Build Next.js…", ID_NEXT_BUILD, 480, 610, 240, 28, WS_TABSTOP);
     child(
         hwnd,
         "BUTTON",
@@ -1374,86 +1450,29 @@ fn panel(dc: Handle, color: u32, x: i32, y: i32, width: i32, height: i32) {
     }
 }
 
-fn brand_logo(dc: Handle) {
-    let logo = include_bytes!("../assets/tta-logo.bmp");
+fn draw_bitmap(dc: Handle, bitmap: &[u8], x: i32, y: i32, width: i32, height: i32) {
+    if bitmap.len() < 54 { return; }
     let mut info = [0u32; 10];
-    for (word, bytes) in info.iter_mut().zip(logo[14..54].chunks_exact(4)) {
+    for (word, bytes) in info.iter_mut().zip(bitmap[14..54].chunks_exact(4)) {
         *word = u32::from_le_bytes(bytes.try_into().expect("embedded BMP header"));
     }
     unsafe {
-        StretchDIBits(dc, 26, 21, 144, 61, 0, 0, 256, 108, logo[54..].as_ptr(),
-            info.as_ptr(), 0, 0x00cc0020);
+        StretchDIBits(dc, x, y, width, height, 0, 0, info[1] as i32, info[2] as i32,
+            bitmap[54..].as_ptr(), info.as_ptr(), 0, 0x00cc0020);
     }
 }
 
-fn illustration(dc: Handle, slot: usize, x: i32, y: i32) {
-    let gray = 0x00604827;
-    let pen = unsafe { CreatePen(0, 2, gray) };
-    let prior = unsafe { SelectObject(dc, pen) };
-    let strokes: &[&[(i32, i32)]] = match slot {
-        0 => &[
-            &[(0, 5), (-8, 12), (0, 19)],
-            &[(24, 5), (32, 12), (24, 19)],
-            &[(17, 2), (11, 22)],
-        ],
-        1 => &[
-            &[(-1, 3), (33, 3), (33, 22), (-1, 22), (-1, 3)],
-            &[(-1, 9), (33, 9)],
-            &[(5, 14), (24, 14)],
-            &[(5, 18), (18, 18)],
-        ],
-        2 => &[
-            &[
-                (15, 1),
-                (28, 7),
-                (28, 20),
-                (15, 26),
-                (2, 20),
-                (2, 7),
-                (15, 1),
-            ],
-            &[(2, 7), (15, 13), (28, 7)],
-            &[(15, 13), (15, 26)],
-        ],
-        3 => &[
-            &[(0, 6), (30, 6), (30, 20), (0, 20), (0, 6)],
-            &[(10, 9), (20, 9), (20, 17), (10, 17), (10, 9)],
-            &[(5, 2), (5, 6)],
-            &[(25, 20), (25, 24)],
-        ],
-        4 => &[
-            &[(1, 19), (8, 3), (15, 20), (23, 4), (31, 19)],
-            &[(1, 23), (31, 23)],
-        ],
-        _ => &[
-            &[
-                (-1, 10),
-                (6, 6),
-                (24, 6),
-                (31, 10),
-                (36, 20),
-                (30, 23),
-                (23, 20),
-                (6, 20),
-                (0, 23),
-                (-5, 20),
-                (-1, 10),
-            ],
-            &[(3, 12), (11, 12)],
-            &[(7, 9), (7, 16)],
-            &[(22, 12), (24, 12)],
-            &[(27, 15), (29, 15)],
-        ],
-    };
-    unsafe {
-        for stroke in strokes {
-            MoveToEx(dc, x + stroke[0].0, y + stroke[0].1, null_mut());
-            for &(a, b) in &stroke[1..] {
-                LineTo(dc, x + a, y + b);
-            }
-        }
-        SelectObject(dc, prior);
-        DeleteObject(pen);
+fn brand_logo(dc: Handle) {
+    draw_bitmap(dc, include_bytes!("../assets/tta-logo.bmp"), 26, 21, 144, 61);
+}
+
+fn app_icon(dc: Handle, app: &Listing, x: i32, y: i32) {
+    if let Some(bitmap) = crate::app_icons::bmp(&app.id) {
+        draw_bitmap(dc, bitmap, x, y, 38, 38);
+    } else {
+        panel(dc, 0x00ffffff, x, y, 38, 38);
+        panel(dc, 0x00a38d4f, x + 8, y + 9, 22, 20);
+        panel(dc, 0x00ffffff, x + 11, y + 14, 16, 12);
     }
 }
 unsafe extern "system" fn window_proc(hwnd: Handle, msg: u32, w: usize, l: isize) -> isize {
@@ -1471,23 +1490,20 @@ unsafe extern "system" fn window_proc(hwnd: Handle, msg: u32, w: usize, l: isize
         panel(dc, 0x00ffffff, 14, 12, 870, 137);
         panel(dc, 0x0046e2ee, 14, 12, 870, 4);
         brand_logo(dc);
-        for (slot, tint) in [
-            0x00f1e5be, 0x00dff6ff, 0x00efdcd6, 0x00dff6ff, 0x00efdcd6, 0x00f1e5be,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let x = 24 + 289 * (slot % 3) as i32;
-            let y = 281 + 160 * (slot / 3) as i32;
-            let selected = GUI.with(|cell| cell.try_borrow().ok().is_some_and(|current| {
-                current.as_ref().is_some_and(|view| {
-                    view.current_app(slot).is_some_and(|(app, _)| view.selected_app.as_deref() == Some(app.id.as_str()))
-                })
-            }));
-            if selected { panel(dc, 0x00a38d4f, x - 2, y - 2, 277, 155); }
-            panel(dc, tint, x, y, 273, 151);
-            illustration(dc, slot, x + 214, y + 15);
-        }
+        GUI.with(|cell| {
+            let Ok(state) = cell.try_borrow() else { return; };
+            let Some(view) = state.as_ref() else { return; };
+            for slot in 0..6 {
+                let Some((app, _)) = view.current_app(slot) else { break; };
+                let x = 24 + 289 * (slot % 3) as i32;
+                let y = 308 + 146 * (slot / 3) as i32;
+                if view.selected_app.as_deref() == Some(&app.id) {
+                    panel(dc, 0x00a38d4f, x - 2, y - 2, 277, 144);
+                }
+                panel(dc, 0x00ffffff, x, y, 273, 140);
+                app_icon(dc, &app, x + 220, y + 11);
+            }
+        });
         EndPaint(hwnd, &paint);
         return 0;
     }
@@ -1542,10 +1558,11 @@ unsafe extern "system" fn window_proc(hwnd: Handle, msg: u32, w: usize, l: isize
                             model.status(hwnd,"Shared mode is active. This session will not use a saved approval.");
                             model.redraw(hwnd);
                         }
-                        ID_REFRESH=>model.load_catalogue(hwnd),
+                        ID_REFRESH if model.installing.is_none()=>model.load_catalogue(hwnd),
                         ID_CHANGELOG=>{ask(hwnd,&format!("TTA Classroom {}",crate::VERSION),crate::CHANGELOG,0x40);},
                         ID_STAGE=>model.review_stage(hwnd),
-                        ID_NEXT_BUILD=>model.next_build(hwnd),
+                        ID_STORE=>model.choose_tab(hwnd,LibraryTab::Store),
+                        ID_LIBRARY=>model.choose_tab(hwnd,LibraryTab::Library),
                         ID_COMBO if (w>>16)&0xffff==1=>{
                             model.show_folder(hwnd);
                             model.load_models(hwnd);
@@ -1567,10 +1584,11 @@ unsafe extern "system" fn window_proc(hwnd: Handle, msg: u32, w: usize, l: isize
                             model.status(hwnd,"Choose an approved coding workspace first.");
                         },
                         FIRST_OPEN..=105=>if let Some((app,_))=model.current_app((id-FIRST_OPEN) as usize) {
-                            model.start_action(hwnd,app,AppAction::Open);
+                            let action = if model.is_member(&app) { AppAction::Open } else { AppAction::Add };
+                            if model.installing.as_deref() != Some(&app.id) { model.start_action(hwnd,app,action); }
                         },
                         FIRST_GET..=125=>if let Some((app,_))=model.current_app((id-FIRST_GET) as usize) {
-                            model.start_action(hwnd,app,AppAction::Install);
+                            if model.installing.is_none() { model.start_action(hwnd,app,AppAction::Install); }
                         },
                         FIRST_DETAILS..=135=>if let Some((app,status))=model.current_app((id-FIRST_DETAILS) as usize) {
                             if model.device.is_some() { model.start_action(hwnd,app,AppAction::Details); }
@@ -1619,12 +1637,15 @@ unsafe fn verify_hidden_controls(hwnd: Handle) -> ResultText {
         let count = GetWindowTextW(ctrl(hwnd, id), buffer.as_mut_ptr(), buffer.len() as i32) as usize;
         String::from_utf16_lossy(&buffer[..count])
     };
-    if !visible(ID_NEXT_BUILD)
-        || control_text(ID_NEXT_BUILD) != "Build Next.js…"
-        || IsWindowEnabled(ctrl(hwnd, ID_NEXT_BUILD)) != 0
-    {
-        return Err("Signed-out Classroom Build Next.js control is incorrect.".into());
+    if !visible(ID_STORE) || !visible(ID_LIBRARY) || control_text(ID_STORE) != "TTA Store"
+        || control_text(ID_LIBRARY) != "Library" {
+        return Err("The Store and personal Library controls are not available.".into());
     }
+    SendMessageW(hwnd, WM_COMMAND, ID_LIBRARY as usize, 0);
+    if visible(200) || !control_text(1010).contains("Sign in") {
+        return Err("The signed-out personal Library exposed an app.".into());
+    }
+    SendMessageW(hwnd, WM_COMMAND, ID_STORE as usize, 0);
     let placeholders = library::placeholders();
     if placeholders.len() != 6 {
         return Err("Expected six built-in classroom apps.".into());
@@ -1658,10 +1679,15 @@ unsafe fn verify_hidden_controls(hwnd: Handle) -> ResultText {
         blender.installed_version = Some("4.1".into());
         blender.latest_version = Some("4.2".into());
         blender.update_available = true;
+        view.members.insert("blender".into());
         view.redraw(hwnd);
     });
     if !visible(FIRST_UPDATE) || visible(FIRST_GET) || control_text(FIRST_OPEN) != "Open" {
         return Err("An older installed app must show Open and a separate Update action.".into());
+    }
+    SendMessageW(hwnd, WM_COMMAND, ID_LIBRARY as usize, 0);
+    if control_text(200) != "Blender" || visible(201) {
+        return Err("The Library did not isolate the recorded installed app.".into());
     }
     Ok(())
 }

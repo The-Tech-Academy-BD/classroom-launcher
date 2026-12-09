@@ -1,5 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod app_icons;
 mod browser_check;
 mod checkout;
 mod coding;
@@ -7,6 +8,7 @@ mod device;
 mod identity;
 mod library;
 mod next_build;
+mod personal_library;
 #[cfg(target_os = "macos")]
 mod mac_ui;
 #[cfg(target_os = "macos")]
@@ -15,7 +17,7 @@ mod mac_keychain;
 mod windows_ui;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const CHANGELOG: &str = "Search the classroom library and select an app for details. Open an installed app or choose Update when a newer version is available.";
+pub const CHANGELOG: &str = "Browse TTA Store, keep your installed apps in Library, and open your coding workspace from OpenCode.";
 
 fn main() {
     #[cfg(target_os = "windows")]

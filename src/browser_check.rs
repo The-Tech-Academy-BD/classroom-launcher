@@ -136,7 +136,7 @@ pub(crate) fn next_structure(version: u64, files: &Files) -> Option<Value> {
     let valid = (has("app/page") && has("app/layout")) || (has("src/app/page") && has("src/app/layout"))
         || has("pages/index") || has("src/pages/index");
     Some(json!({"version":version,"passed":false,"ran":false,"scaffold_valid":valid,"runner":"Next.js scaffold",
-        "output":if valid {"The Next.js source layout is ready. Use Build Next.js… in Classroom to review and run the production compiler locally. No compilation has run yet."}
+        "output":if valid {"The Next.js source layout is ready. To compile this trusted project locally, review and run its package build script. No compilation has run yet."}
             else {"Next.js source is incomplete. Provide an App Router homepage and root layout or a Pages Router index."}}))
 }
 

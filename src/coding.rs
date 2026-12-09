@@ -891,7 +891,7 @@ fn describe(action: &str) -> Value {
         "write" => ("Create or edit a local source file using the latest revision.", json!({"path":{"type":"string"},"version":{"type":"integer"},"content":{"type":"string"}}), json!(["path","version","content"])),
         "replace" => ("Replace a single exact snippet of local source.", json!({"path":{"type":"string"},"version":{"type":"integer"},"before":{"type":"string"},"after":{"type":"string"}}), json!(["path","version","before","after"])),
         "diff" => ("List changed files against the staging baseline.", json!({}), json!([])),
-        "build" => ("Load a static index.html in the isolated local browser, or inspect a Next.js scaffold. Use the Classroom Build Next.js action for real compilation.", json!({"language":{"type":"string"}}), json!(["language"])),
+        "build" => ("Load a static index.html in the isolated local browser, or inspect a Next.js scaffold. For production compilation, use the trusted project’s reviewed package build script.", json!({"language":{"type":"string"}}), json!(["language"])),
         "test" => ("Run checks.html or project.test.js in the isolated local browser.", json!({"language":{"type":"string"}}), json!(["language"])),
         _ => unreachable!("only reviewed actions have MCP descriptors"),
     };
@@ -1180,7 +1180,7 @@ mod tests {
                         let (continued,error,ok) = prompt("Continue",Some(&sess));
                         assert!(ok && continued.contains("Continued the existing Next.js app"),"{error} / {continued}");
                         let (build,error,ok) = prompt("Build the Next.js app",Some(&sess));
-                        assert!(ok && build.contains("Build Next.js") && build.contains("No compilation has run yet"),"{error} / {build}");
+                        assert!(ok && build.contains("package build script") && build.contains("No compilation has run yet"),"{error} / {build}");
                         assert_eq!(next_count.load(Ordering::SeqCst),10);
                         #[cfg(unix)]
                         {

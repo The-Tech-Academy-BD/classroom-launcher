@@ -1,5 +1,5 @@
 //! AppKit window implemented in Rust. AppKit objects stay on the main thread.
-use crate::{coding, identity, library};
+use crate::{coding, identity, library, personal_library::LibraryState};
 use std::{
     ffi::{c_char, c_void, CStr, CString},
     path::{Path, PathBuf},
@@ -125,6 +125,12 @@ struct Screen {
     window: usize,
     catalogue: usize,
     account: usize,
+    account_details: usize,
+    section_heading: usize,
+    section_description: usize,
+    store_tab: usize,
+    library_tab: usize,
+    section: Section,
     sign_in: usize,
     remember: usize,
     sign_out: usize,
@@ -133,13 +139,17 @@ struct Screen {
     detail_container: usize,
     result_label: usize,
     refresh_button: usize,
-    project_controls: [usize; 4],
+    project_controls: [usize; 3],
     visible: Vec<usize>,
     active_app: Option<usize>,
     query: String,
     catalogue_generation: u64,
     located: std::collections::HashMap<String, PathBuf>,
     installations: std::collections::HashMap<String, library::AppStatus>,
+    library_state: Option<Arc<LibraryState>>,
+    adopted: std::collections::HashSet<String>,
+    icons: std::collections::HashMap<String, usize>,
+    bundle_icons: std::collections::HashMap<String, (PathBuf, usize)>,
     status: usize,
     rows: Vec<library::Listing>,
     busy: bool,
@@ -155,7 +165,20 @@ const REFRESH: isize = 4;
 const ABOUT: isize = 5;
 const STAGE: isize = 6;
 const WORKSPACE: isize = 7;
-const NEXT_BUILD: isize = 8;
+const STORE_TAB: isize = 14;
+const LIBRARY_TAB: isize = 15;
+const ADD_LIBRARY: isize = 17;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Store,
+    Library,
+}
+
+struct AccountLabels {
+    name: String,
+    details: String,
+}
 
 #[derive(Clone)]
 struct SelectedProject {
@@ -219,21 +242,25 @@ unsafe fn resizing(view: Obj, mask: usize) -> Obj {
 
 unsafe fn primary(parent: Obj, target: Obj, title: &str, id: isize, bounds: Rect) -> Obj {
     let widget = button(parent, target, title, id, bounds);
-    send!(widget, "setBordered:", (false): bool => ());
+    style_button(widget, title, true);
+    widget
+}
+
+unsafe fn style_button(widget: Obj, title: &str, selected: bool) {
+    send!(widget, "setBordered:", (!selected): bool => ());
     send!(widget, "setWantsLayer:", (true): bool => ());
     let layer = send!(widget, "layer" => Obj);
-    let tint = send!(color(BLUE), "CGColor" => Obj);
+    let tint = if selected { send!(color(BLUE), "CGColor" => Obj) } else { std::ptr::null_mut() };
     send!(layer, "setBackgroundColor:", (tint): Obj => ());
     send!(layer, "setCornerRadius:", (8.0): f64 => ());
     let attrs = send!(class("NSMutableDictionary\0"), "dictionary" => Obj);
     let base = send!(class("NSFont\0"), "boldSystemFontOfSize:", (13.0): f64 => Obj);
-    send!(attrs, "setObject:forKey:", (color(0xFFFFFF)): Obj, (string("NSColor")): Obj => ());
+    send!(attrs, "setObject:forKey:", (color(if selected { 0xFFFFFF } else { INK })): Obj, (string("NSColor")): Obj => ());
     send!(attrs, "setObject:forKey:", (base): Obj, (string("NSFont")): Obj => ());
     let title = send!(send!(class("NSAttributedString\0"), "alloc" => Obj),
         "initWithString:attributes:", (string(title)): Obj, (attrs): Obj => Obj);
     send!(widget, "setAttributedTitle:", (title): Obj => ());
     send!(title, "release" => ());
-    widget
 }
 
 unsafe fn hide(view: usize, hidden: bool) {
@@ -260,15 +287,19 @@ fn line(value: &str) {
     });
 }
 
-fn account_changed(value: Option<String>) {
+fn account_changed(value: Option<AccountLabels>) {
     screen(|view| unsafe {
         view.signed_in = value.is_some();
         if value.is_none() {
             view.selected = None;
             view.active_app = None;
+            view.section = Section::Store;
             view.rows.clear();
             view.located.clear();
             view.installations.clear();
+            clear_bundle_icons(view);
+            view.library_state = None;
+            view.adopted.clear();
             view.query.clear();
             send!(view.search as Obj, "setStringValue:", (string("")): Obj => ());
             send!(view.remember as Obj, "setState:", (0): isize => ());
@@ -277,24 +308,34 @@ fn account_changed(value: Option<String>) {
         hide(view.remember, view.signed_in);
         hide(view.sign_out, !view.signed_in);
         hide(view.refresh_button, !view.signed_in);
+        hide(view.store_tab, !view.signed_in);
+        hide(view.library_tab, !view.signed_in);
         hide(view.search, !view.signed_in);
         hide(view.result_label, !view.signed_in);
-        hide(view.detail_container, !view.signed_in);
         for control in view.project_controls {
             hide(control, !view.signed_in);
         }
         draw_catalogue(view);
-        let label = value.as_deref().unwrap_or("Signed out");
-        send!(view.account as Obj, "setStringValue:", (string(label)): Obj => ());
+        let name = value.as_ref().map_or("Signed out", |labels| labels.name.as_str());
+        let details = value.as_ref().map_or("", |labels| labels.details.as_str());
+        send!(view.account as Obj, "setStringValue:", (string(name)): Obj => ());
+        send!(view.account as Obj, "setToolTip:", (if value.is_some() { string(name) } else { std::ptr::null_mut() }): Obj => ());
+        send!(view.account_details as Obj, "setStringValue:", (string(details)): Obj => ());
     });
 }
 
-fn labelled(device: &identity::NativeDevice) -> String {
+fn labelled(device: &identity::NativeDevice) -> AccountLabels {
     let role = match device.role() {
         identity::Role::Staff => "Staff",
         identity::Role::Student => "Student",
     };
-    format!("{} · {}{}", role, device.seat(), if device.remembered() { " · Private Mac" } else { " · Shared session" })
+    let profile = device.profile().ok();
+    let name = profile.as_ref().and_then(|details| details.display_name.as_deref()).unwrap_or(role);
+    let details = match profile.as_ref().and_then(|details| details.student_id.as_deref()) {
+        Some(student_id) if device.role() == identity::Role::Student => format!("Student ID {student_id}"),
+        _ => format!("{role} · {}", if device.remembered() { "Private Mac" } else { "Shared session" }),
+    };
+    AccountLabels { name: name.into(), details }
 }
 
 fn begin(status: &str, task: impl FnOnce() + Send + 'static) {
@@ -384,11 +425,20 @@ fn refresh() {
         view.catalogue_generation
     }) else { return; };
     let account = ACCOUNT.lock().ok().and_then(|slot| slot.clone());
-    let located = screen(|view| view.located.clone()).unwrap_or_default();
+    let (located, existing_library) = screen(|view| (view.located.clone(), view.library_state.clone())).unwrap_or_default();
     thread::spawn(move || {
         let result = load_catalogue(account.as_deref()).map(|rows| {
+            let state = existing_library.or_else(|| {
+                account.as_deref().and_then(|device| LibraryState::open(device).ok()).map(Arc::new)
+            });
+            let manifest = state.as_deref();
+            let mut adopted = std::collections::HashSet::new();
             let installations = rows.iter().map(|app| {
-                let found = located.get(&app.id).and_then(|path| library::safe_executable(app, path).ok());
+                let saved = manifest.and_then(|manifest| manifest.path(app));
+                if saved.is_some() { adopted.insert(app.id.clone()); }
+                let found = saved.or_else(|| {
+                    located.get(&app.id).and_then(|path| library::safe_executable(app, path).ok())
+                });
                 let status = if found.is_some() {
                     library::status_for_path(app, found)
                 } else {
@@ -396,7 +446,7 @@ fn refresh() {
                 };
                 (app.id.clone(), status)
             }).collect();
-            (rows, installations)
+            (rows, installations, state, adopted)
         });
         post(move || {
             if screen(|view| view.catalogue_generation) != Some(owner) { return; }
@@ -409,9 +459,16 @@ fn refresh() {
                 return;
             }
             match result {
-                Ok((rows, installations)) => {
+                Ok((rows, installations, state, adopted)) => {
+                    let can_save = state.is_some();
+                    screen(|view| {
+                        view.library_state = state;
+                        view.adopted = adopted;
+                    });
                     render_rows(rows, installations);
-                    line(if current.is_some() { "Choose a classroom app." } else { "Sign in to view your assigned apps." });
+                    line(if current.is_none() { "Sign in to browse the TTA Store." }
+                         else if can_save { "Choose a classroom app." }
+                         else { "Could not load My Library. Refresh to try again." });
                 }
                 Err(error) => {
                     render_rows(Vec::new(), Default::default());
@@ -423,7 +480,7 @@ fn refresh() {
 }
 
 fn load_catalogue(account: Option<&identity::NativeDevice>) -> Result<Vec<library::Listing>, String> {
-    account.map_or_else(|| Ok(Vec::new()), library::assigned_entries)
+    account.map_or_else(|| Ok(Vec::new()), library::store_entries)
 }
 
 fn render_rows(rows: Vec<library::Listing>, installations: std::collections::HashMap<String, library::AppStatus>) {
@@ -432,13 +489,134 @@ fn render_rows(rows: Vec<library::Listing>, installations: std::collections::Has
         view.active_app = previous.and_then(|id| rows.iter().position(|app| &app.id == id));
         view.rows = rows;
         view.installations = installations;
+        refresh_bundle_icons(view);
         draw_catalogue(view);
     });
 }
 
+fn choose_section(section: Section) {
+    screen(|view| unsafe {
+        if !view.signed_in || view.section == section { return; }
+        view.section = section;
+        view.query.clear();
+        send!(view.search as Obj, "setStringValue:", (string("")): Obj => ());
+        draw_catalogue(view);
+        scroll_from_top(view.catalogue as Obj, 0.0);
+    });
+}
+
+fn installed(view: &Screen, id: &str) -> bool {
+    view.installations.get(id).is_some_and(|status| status.path.is_some())
+}
+
+unsafe fn clear_bundle_icons(view: &mut Screen) {
+    for (_, (_, icon)) in view.bundle_icons.drain() {
+        send!(icon as Obj, "release" => ());
+    }
+}
+
+unsafe fn refresh_bundle_icons(view: &mut Screen) {
+    let previously = std::mem::take(&mut view.bundle_icons);
+    let mut stale = previously;
+    for app in &view.rows {
+        if view.icons.contains_key(&app.id) { continue; }
+        let Some(path) = view.installations.get(&app.id).and_then(|status| status.path.as_ref()) else { continue; };
+        let Some(display) = path.to_str() else { continue; };
+        let existing = stale.remove(&app.id);
+        if let Some((old_path, icon)) = existing {
+            if old_path == *path {
+                view.bundle_icons.insert(app.id.clone(), (old_path, icon));
+                continue;
+            }
+            send!(icon as Obj, "release" => ());
+        }
+        let workspace = send!(class("NSWorkspace\0"), "sharedWorkspace" => Obj);
+        let icon = send!(workspace, "iconForFile:", (string(display)): Obj => Obj);
+        if !icon.is_null() {
+            send!(icon, "retain" => Obj);
+            view.bundle_icons.insert(app.id.clone(), (path.clone(), icon as usize));
+        }
+    }
+    for (_, (_, icon)) in stale {
+        send!(icon as Obj, "release" => ());
+    }
+}
+
+unsafe fn app_icon(view: &Screen, app: &library::Listing) -> Obj {
+    if let Some(icon) = view.icons.get(&app.id) {
+        return *icon as Obj;
+    }
+    if let Some((_, icon)) = view.bundle_icons.get(&app.id) {
+        return *icon as Obj;
+    }
+    send!(class("NSImage\0"), "imageWithSystemSymbolName:accessibilityDescription:",
+          (string("app.dashed")): Obj, (string("Application")): Obj => Obj)
+}
+
+fn remember_library_app(
+    item: library::Listing,
+    path: PathBuf,
+    installed: library::AppStatus,
+    opened: bool,
+) {
+    let device = ACCOUNT.lock().ok().and_then(|account| account.clone());
+    let state = screen(|view| {
+        let current = view.rows.iter().any(|entry| entry.id == item.id);
+        (view.signed_in && current).then(|| view.library_state.clone()).flatten()
+    }).flatten();
+    let Some((device, state)) = device.zip(state) else {
+        line(if opened { "Application opened. My Library is unavailable." } else { "My Library is unavailable." });
+        return;
+    };
+    std::thread::spawn(move || {
+        let saved = if opened {
+            state.remember_detected(&device, &item, &path)
+        } else {
+            verified_listing(&item).and_then(|_| {
+                if item.id == "opencode" { verify_editor_publisher(&path)?; }
+                state.remember_detected(&device, &item, &path)
+            })
+        };
+        post(move || {
+            let same_account = ACCOUNT.lock().ok().and_then(|slot| slot.clone())
+                .is_some_and(|current| Arc::ptr_eq(&current, &device) && current.active());
+            if !same_account { return; }
+            let success = saved.is_ok();
+            screen(|view| unsafe {
+                if !view.rows.iter().any(|entry| entry.id == item.id) { return; }
+                view.located.insert(item.id.clone(), path);
+                view.installations.insert(item.id.clone(), installed);
+                if success {
+                    view.catalogue_generation += 1;
+                    view.adopted.insert(item.id);
+                }
+                refresh_bundle_icons(view);
+                draw_catalogue(view);
+            });
+            match saved {
+                Ok(()) => line(if opened { "Application opened. Available in My Library." } else { "Added to My Library." }),
+                Err(error) if !opened => line(&error),
+                Err(_) => line("Application opened. Could not save it to My Library."),
+            }
+        });
+    });
+}
+
 unsafe fn draw_catalogue(view: &mut Screen) {
+    let in_library = view.section == Section::Library;
+    style_button(view.store_tab as Obj, "TTA Store", !in_library);
+    style_button(view.library_tab as Obj, "My Library", in_library);
+    let (heading, description, prompt) = if in_library {
+        ("My Library", "Open your classroom apps installed on this Mac.", "Search installed apps")
+    } else {
+        ("TTA Store", "Discover school-approved apps for your Mac.", "Search the TTA Store")
+    };
+    send!(view.section_heading as Obj, "setStringValue:", (string(heading)): Obj => ());
+    send!(view.section_description as Obj, "setStringValue:", (string(description)): Obj => ());
+    send!(view.search as Obj, "setPlaceholderString:", (string(prompt)): Obj => ());
     view.visible = view.rows.iter().enumerate().filter_map(|(index, app)| {
-        library::matches_search(app, &view.query).then_some(index)
+        let in_section = !in_library || (view.adopted.contains(&app.id) && installed(view, &app.id));
+        (in_section && library::matches_search(app, &view.query)).then_some(index)
     }).collect();
     if !view.active_app.is_some_and(|i| view.visible.contains(&i)) {
         view.active_app = view.visible.first().copied();
@@ -461,9 +639,13 @@ unsafe fn draw_catalogue(view: &mut Screen) {
         let content = send!(surface, "contentView" => Obj);
         let badge = box_view(content, rect(12.0, 9.0, 37.0, 36.0), 0xE5F2F1, 0xE5F2F1, 8.0);
         let badge = send!(badge, "contentView" => Obj);
-        let initial = app.title.chars().next().map(|letter| letter.to_uppercase().to_string()).unwrap_or_default();
-        let initial = label(badge, &initial, rect(0.0, 6.0, 35.0, 22.0), 16.0, true, BLUE);
-        send!(initial, "setAlignment:", (1): usize => ());
+        let icon = app_icon(view, app);
+        let image = send!(send!(class("NSImageView\0"), "alloc" => Obj),
+            "initWithFrame:", (rect(4.0, 4.0, 29.0, 28.0)): Rect => Obj);
+        send!(image, "setImage:", (icon): Obj => ());
+        send!(image, "setImageScaling:", (3): usize => ());
+        add(badge, image);
+        send!(image, "release" => ());
         let installed = view.installations.get(&app.id).is_some_and(|status| status.path.is_some());
         let title_width = width - if installed { 204.0 } else { 143.0 };
         let title = label(content, &app.title, rect(59.0, 27.0, title_width, 20.0), 15.0, true, INK);
@@ -480,13 +662,24 @@ unsafe fn draw_catalogue(view: &mut Screen) {
         }
     }
     if view.visible.is_empty() {
-        let headline = if !view.signed_in { "Your classroom library" } else if view.rows.is_empty() { "No apps assigned" } else { "No matching apps" };
-        let help = if !view.signed_in { "Continue with your enrolled Google account to load your apps." }
-            else if view.rows.is_empty() { "Check with your teacher, or refresh the library." }
-            else { "Try a different app name or keyword." };
+        let (headline, help) = if !view.signed_in {
+            ("Sign in to Classroom", "Use your enrolled Google account to see your classroom apps.")
+        } else if !view.query.trim().is_empty() {
+            ("No matching apps", "Try a different app name or keyword.")
+        } else if in_library {
+            ("No apps in My Library", "Open an installed app from the TTA Store to add it here.")
+        } else {
+            ("No apps available", "Refresh the TTA Store or check your connection.")
+        };
         label(panel, headline, rect(14.0, height - 46.0, width - 28.0, 23.0), 17.0, true, INK);
         let text = label(panel, help, rect(14.0, height - 91.0, width - 28.0, 39.0), 13.0, false, MUTED);
+        let cell = send!(text, "cell" => Obj);
+        send!(cell, "setWraps:", (true): bool => ());
         send!(text, "setMaximumNumberOfLines:", (2): isize => ());
+        if in_library && view.signed_in && view.query.trim().is_empty() {
+            primary(panel, view.target as Obj, "Browse TTA Store", STORE_TAB,
+                rect(14.0, height - 133.0, 152.0, 32.0));
+        }
     }
     let clip = send!(scroll, "contentView" => Obj);
     let was_panel = send!(scroll, "documentView" => Obj);
@@ -500,6 +693,7 @@ unsafe fn draw_catalogue(view: &mut Screen) {
     scroll_from_top(scroll, previous_scroll);
     let total = format!("{} {}", view.visible.len(), if view.visible.len() == 1 { "app" } else { "apps" });
     send!(view.result_label as Obj, "setStringValue:", (string(&total)): Obj => ());
+    hide(view.detail_container, !view.signed_in || view.active_app.is_none());
     draw_detail(view);
 }
 
@@ -565,6 +759,10 @@ unsafe fn draw_detail(view: &Screen) {
         label(body, "Edit and test in a local folder.", rect(19.0, top - 285.0, full - 39.0, 21.0), 13.0, false, MUTED);
         label(body, "Choose when to stage a VPS preview.", rect(19.0, top - 308.0, full - 39.0, 21.0), 13.0, false, MUTED);
     }
+    if view.section == Section::Store && install.path.is_some() && !view.adopted.contains(&app.id) {
+        let y = top - if app.id == "opencode" { 344.0 } else { 243.0 };
+        button(body, view.target as Obj, "Add to My Library", ADD_LIBRARY, rect(14.0, y.max(8.0), 172.0, 32.0));
+    }
 }
 
 extern "C" fn search_changed(_: Obj, _: Sel, notification: Obj) {
@@ -618,8 +816,7 @@ fn choose_location(prompt: &str, project_folder: bool, initial: Option<&Path>) -
 fn verified_listing(item: &library::Listing) -> Result<library::Listing, String> {
     let account = ACCOUNT.lock().map_err(|_| "Sign in again.")?;
     let device = account.as_ref().ok_or("Sign in first.")?;
-    coding::projects(device)?;
-    library::refresh_assigned_listing(device, item)
+    library::refresh_store_listing(device, item)
 }
 
 fn mac_publisher(app: &library::Listing) -> &str {
@@ -696,13 +893,10 @@ fn open_library_app(item: library::Listing, action: LibraryAction) {
                     return;
                 };
                 if result.is_ok() {
-                    screen(|view| unsafe {
-                        view.located.insert(item.id.clone(), path);
-                        view.installations.insert(item.id.clone(), installed);
-                        draw_catalogue(view);
-                    });
+                    remember_library_app(item, path, installed, true);
+                } else {
+                    line(result.err().as_deref().unwrap_or("Could not open the application."));
                 }
-                line(result.err().as_deref().unwrap_or("Application opened."));
             }
             Err(error) => line(&error),
         });
@@ -723,7 +917,7 @@ fn open_coding(item: library::Listing) {
     thread::spawn(move || {
         let account = ACCOUNT.lock().expect("account lock");
         let result = account.as_ref().ok_or("Sign in first.".to_string()).and_then(|device| {
-            library::refresh_assigned_listing(device, &item)?;
+            library::refresh_store_listing(device, &item)?;
             let projects = coding::projects(device)?.into_iter().map(|project| {
                 let saved = coding::remembered_folder(device, &project.id).ok().flatten();
                 (project, saved)
@@ -908,39 +1102,6 @@ fn open_workspace() {
     });
 }
 
-fn next_build() {
-    let Some(selection) = screen(|view| view.selected.clone()).flatten() else {
-        line("Open a local coding project before running a Next.js build.");
-        return;
-    };
-    let plan = match coding::plan_next_build(&selection.folder) {
-        Ok(plan) => plan,
-        Err(error) => { line(&error); return; }
-    };
-    let details = format!(
-        "Run a Next.js production build in this local app?\n\n{}\n\nOnly continue if you trust this project. This runs project JavaScript with the installed Node and Next.js packages. Classroom does not install packages or upload files. The project's code can access resources available to your macOS user.",
-        plan.folder.display()
-    );
-    if !confirm("Run local Next.js production build", &details, "Run build") { return; }
-    begin("Running the confirmed local Next.js production build…", move || {
-        let device = ACCOUNT.lock().ok().and_then(|account| account.clone())
-            .filter(|device| selection.matches(device));
-        let result = (|| {
-            let device = device.ok_or("Sign in to this Classroom project again.".to_owned())?;
-            let _lock = coding::authorize_local_build(&device, &selection.id, &selection.folder)?;
-            if !device.active() { return Err("Sign in to this Classroom project again.".into()); }
-            coding::run_next_build(plan)
-        })();
-        post(move || match result {
-            Ok(summary) => line(&summary),
-            Err(error) => {
-                line("The local Next.js production build did not complete.");
-                confirm("Local Next.js build output", &error, "OK");
-            }
-        });
-    });
-}
-
 fn stage() {
     let Some(selection) = screen(|view| view.selected.clone()).flatten() else {
         line("Open a local coding project before reviewing staging.");
@@ -1023,8 +1184,20 @@ extern "C" fn action(_: Obj, _: Sel, sender: Obj) {
             }
         }
         STAGE => stage(),
-        NEXT_BUILD => next_build(),
         WORKSPACE => open_workspace(),
+        STORE_TAB => choose_section(Section::Store),
+        LIBRARY_TAB => choose_section(Section::Library),
+        ADD_LIBRARY => {
+            let choice = screen(|view| {
+                let app = view.rows.get(view.active_app?)?;
+                let install = view.installations.get(&app.id)?;
+                Some((app.clone(), install.path.as_ref()?.clone(), install.clone()))
+            }).flatten();
+            if let Some((app, path, install)) = choice {
+                line("Checking this installed application…");
+                remember_library_app(app, path, install, false);
+            }
+        }
         CODING => {
             let entry = screen(|view| view.active_app.and_then(|index| view.rows.get(index)).cloned()).flatten();
             if let Some(entry) = entry.filter(|item| item.id == "opencode") {
@@ -1151,6 +1324,15 @@ unsafe fn make_screen(app: Obj) -> Result<Screen, String> {
     send!(window, "setDelegate:", (target): Obj => ());
     send!(window, "setBackgroundColor:", (color(CANVAS)): Obj => ());
     let content = send!(window, "contentView" => Obj);
+    let mut icons = std::collections::HashMap::new();
+    for id in ["opencode", "vscode", "blender", "arduino", "processing", "godot"] {
+        if let Some(png) = crate::app_icons::png(id) {
+            let data = send!(class("NSData\0"), "dataWithBytes:length:",
+                            (png.as_ptr()): *const u8, (png.len()): usize => Obj);
+            let icon = send!(send!(class("NSImage\0"), "alloc" => Obj), "initWithData:", (data): Obj => Obj);
+            if !icon.is_null() { icons.insert(id.to_owned(), icon as usize); }
+        }
+    }
     send!(content, "setWantsLayer:", (true): bool => ());
     let layer = send!(content, "layer" => Obj);
     let canvas_color = send!(color(CANVAS), "CGColor" => Obj);
@@ -1173,28 +1355,30 @@ unsafe fn make_screen(app: Obj) -> Result<Screen, String> {
     send!(image_view, "release" => ());
     send!(image, "release" => ());
     resizing(label(side, "ACCOUNT", rect(20.0, 524.0, 183.0, 17.0), 11.0, true, BLUE), 8);
-    let account = resizing(label(side, "Signed out", rect(20.0, 484.0, 188.0, 36.0), 14.0, true, INK), 8);
-    send!(account, "setMaximumNumberOfLines:", (2): isize => ());
+    let account = resizing(label(side, "Signed out", rect(20.0, 491.0, 188.0, 25.0), 15.0, true, INK), 8);
+    send!(account, "setLineBreakMode:", (4): isize => ());
+    let account_details = resizing(label(side, "", rect(20.0, 467.0, 188.0, 22.0), 12.0, false, MUTED), 8);
+    send!(account_details, "setLineBreakMode:", (4): isize => ());
     let sign_in = resizing(primary(side, target, "Continue with Google", SIGN_IN, rect(15.0, 445.0, 199.0, 36.0)), 8);
     let remember = resizing(button(side, target, "Remember this private Mac", REMEMBER,
                                   rect(18.0, 414.0, 200.0, 27.0)), 8);
     send!(remember, "setButtonType:", (3): usize => ());
     let sign_out = resizing(button(side, target, "Sign out / switch account", SIGN_OUT,
-                                  rect(15.0, 445.0, 199.0, 36.0)), 8);
+                                  rect(15.0, 428.0, 199.0, 36.0)), 8);
     hide(sign_out as usize, true);
     let project_label = resizing(label(side, "PROJECTS", rect(20.0, 365.0, 183.0, 17.0), 11.0, true, BLUE), 8);
     let project_button = resizing(button(side, target, "Open pilot workspace", WORKSPACE, rect(16.0, 319.0, 195.0, 34.0)), 8);
-    let build_button = resizing(button(side, target, "Build Next.js…", NEXT_BUILD, rect(16.0, 280.0, 195.0, 34.0)), 8);
-    let stage_button = resizing(button(side, target, "Review VPS staging", STAGE, rect(16.0, 241.0, 195.0, 34.0)), 8);
+    let stage_button = resizing(button(side, target, "Review VPS staging", STAGE, rect(16.0, 280.0, 195.0, 34.0)), 8);
     label(side, &format!("Classroom {}", crate::VERSION), rect(20.0, 56.0, 180.0, 19.0), 12.0, false, MUTED);
     button(side, target, "Setup help", HELP, rect(16.0, 18.0, 95.0, 31.0));
     button(side, target, "What’s new", ABOUT, rect(115.0, 18.0, 96.0, 31.0));
-    resizing(label(content, "App library", rect(255.0, 593.0, 430.0, 53.0), 36.0, true, INK), 8);
-    resizing(label(content, "Find and open the apps assigned to your classroom account.",
-                   rect(257.0, 563.0, 493.0, 24.0), 14.0, false, MUTED), 8);
-    let refresh_button = resizing(button(content, target, "Refresh library", REFRESH, rect(850.0, 605.0, 142.0, 33.0)), 9);
+    let section_heading = resizing(label(content, "TTA Store", rect(255.0, 593.0, 430.0, 53.0), 36.0, true, INK), 8);
+    let section_description = resizing(label(content, "", rect(257.0, 563.0, 493.0, 24.0), 14.0, false, MUTED), 8);
+    let store_tab = resizing(primary(content, target, "TTA Store", STORE_TAB, rect(257.0, 521.0, 113.0, 32.0)), 8);
+    let library_tab = resizing(button(content, target, "My Library", LIBRARY_TAB, rect(375.0, 521.0, 113.0, 32.0)), 8);
+    let refresh_button = resizing(button(content, target, "Refresh apps", REFRESH, rect(850.0, 605.0, 142.0, 33.0)), 9);
     let search = send!(class("NSSearchField\0"), "alloc" => Obj);
-    let search = send!(search, "initWithFrame:", (rect(257.0, 517.0, 442.0, 31.0)): Rect => Obj);
+    let search = send!(search, "initWithFrame:", (rect(257.0, 479.0, 442.0, 31.0)): Rect => Obj);
     send!(search, "setPlaceholderString:", (string("Search apps")): Obj => ());
     send!(search, "setDelegate:", (target): Obj => ());
     send!(search, "setTarget:", (target): Obj => ());
@@ -1202,9 +1386,9 @@ unsafe fn make_screen(app: Obj) -> Result<Screen, String> {
     add(content, search);
     resizing(search, 10);
     send!(search, "release" => ());
-    let result_label = resizing(label(content, "", rect(257.0, 485.0, 170.0, 23.0), 12.0, true, MUTED), 8);
+    let result_label = resizing(label(content, "", rect(257.0, 447.0, 170.0, 23.0), 12.0, true, MUTED), 8);
     let catalogue = send!(class("NSScrollView\0"), "alloc" => Obj);
-    let catalogue = send!(catalogue, "initWithFrame:", (rect(255.0, 54.0, 443.0, 424.0)): Rect => Obj);
+    let catalogue = send!(catalogue, "initWithFrame:", (rect(255.0, 54.0, 443.0, 386.0)): Rect => Obj);
     send!(catalogue, "setHasVerticalScroller:", (true): bool => ());
     send!(catalogue, "setDrawsBackground:", (false): bool => ());
     send!(catalogue, "setScrollerStyle:", (0): isize => ());
@@ -1216,15 +1400,20 @@ unsafe fn make_screen(app: Obj) -> Result<Screen, String> {
     let detail = send!(detail_container, "contentView" => Obj);
     let status = resizing(label(content, "Checking Classroom access…", rect(257.0, 12.0, 730.0, 37.0), 13.0, false, MUTED), 2);
     send!(status, "setMaximumNumberOfLines:", (2): isize => ());
+    send!(window, "setContentSize:", (Size { width: 1016.0, height: 705.0 }): Size => ());
     Ok(Screen {
         content: content as usize, target: target as usize, window: window as usize,
         catalogue: catalogue as usize, account: account as usize, status: status as usize,
+        account_details: account_details as usize, section_heading: section_heading as usize,
+        section_description: section_description as usize, store_tab: store_tab as usize,
+        library_tab: library_tab as usize, section: Section::Store,
         sign_in: sign_in as usize, remember: remember as usize, sign_out: sign_out as usize,
         search: search as usize, detail: detail as usize, detail_container: detail_container as usize,
         result_label: result_label as usize,
         refresh_button: refresh_button as usize,
-        project_controls: [project_label as usize, project_button as usize, build_button as usize, stage_button as usize],
+        project_controls: [project_label as usize, project_button as usize, stage_button as usize],
         rows: Vec::new(), visible: Vec::new(), active_app: None, query: String::new(), catalogue_generation: 0, located: Default::default(), installations: Default::default(),
+        library_state: None, adopted: Default::default(), icons, bundle_icons: Default::default(),
         busy: false, signed_in: false, editor_open: false, selected: None,
     })
 }
@@ -1263,7 +1452,7 @@ pub fn run() -> Result<(), String> {
         send!(app, "activateIgnoringOtherApps:", (true): bool => ());
         account_changed(None);
         if !std::env::args().any(|arg| arg == "--shared") { restore(); }
-        else { line("Sign in to view your assigned apps."); }
+        else { line("Sign in to browse the TTA Store."); }
         send!(app, "run" => ());
         send!(pool, "drain" => ());
         Ok(())
@@ -1273,17 +1462,22 @@ pub fn run() -> Result<(), String> {
 
 unsafe fn smoke_hidden() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
-    let path = args.iter().skip_while(|arg| arg.as_str() != "--smoke-hidden").nth(1);
+    let output = args.iter().skip_while(|arg| arg.as_str() != "--smoke-hidden").nth(1);
+    let has_flag = |flag: &str| args.iter().any(|arg| arg == flag);
+    let signed_out_preview = has_flag("--signed-out-preview");
+    let blank_preview = has_flag("--blank-library-preview");
+    let library_preview = has_flag("--library-preview");
+    let staff_preview = has_flag("--staff-preview");
+    let unadopted_preview = has_flag("--unadopted-store-preview");
+
     account_changed(None);
-    line("Sign in to view your assigned apps.");
-    if let Some(path) = path {
-        if args.iter().any(|arg| arg == "--signed-out-preview") {
-            capture_hidden(path)?;
-        }
+    line("Sign in to browse the TTA Store.");
+    if let Some(output) = output.filter(|_| signed_out_preview) {
+        capture_hidden(output)?;
     }
+
     let mut apps = library::preview_entries();
-    // A private synthetic bundle exercises the same on-disk plist reading as the real UI.
-    // It is never launched and the appearance check does not inspect the login Keychain.
+    // This synthetic bundle only supplies version metadata to the UI. It is never launched.
     let root = std::env::temp_dir().join(format!("tta-classroom-preview-{}", identity::random()?));
     let bundle = root.join("OpenCode.app");
     std::fs::create_dir(&root).map_err(|error| error.to_string())?;
@@ -1294,50 +1488,83 @@ unsafe fn smoke_hidden() -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let bundle = bundle.canonicalize().map_err(|error| error.to_string())?;
     apps[0].macos_version = Some("2.4.6".into());
-    account_changed(Some("Student · Shared session".into()));
-    let installations = apps.iter().map(|app| {
-        let path = (app.id == "opencode").then(|| bundle.clone());
+    account_changed(Some(if staff_preview {
+        AccountLabels { name: "Robin Learning".into(), details: "Staff · Private Mac".into() }
+    } else {
+        AccountLabels { name: "Alex Learning".into(), details: "Student ID S17".into() }
+    }));
+    let snapshot = |fixture: Option<PathBuf>| apps.iter().map(|app| {
+        let path = fixture.clone().filter(|_| app.id == "opencode");
         (app.id.clone(), library::status_for_path(app, path))
     }).collect();
-    render_rows(apps, installations);
-    let widgets = screen(|view| {
+    render_rows(apps.clone(), snapshot(None));
+    let widgets = screen(|view| (view.search, view.store_tab, view.library_tab))
+        .ok_or("Native AppKit controls missing.")?;
+    send!(widgets.2 as Obj, "performClick:", (std::ptr::null_mut()): Obj => ());
+    if screen(|view| view.section == Section::Library && view.visible.is_empty()) != Some(true) {
+        return Err("A fresh account unexpectedly has installed library entries.".into());
+    }
+    if let Some(output) = output.filter(|_| blank_preview) {
+        line("New apps appear here after you open them from the Store.");
+        capture_hidden(output)?;
+    }
+
+    send!(widgets.1 as Obj, "performClick:", (std::ptr::null_mut()): Obj => ());
+    render_rows(apps.clone(), snapshot(Some(bundle.clone())));
+    if screen(|view| !send!(view.detail as Obj, "viewWithTag:", (ADD_LIBRARY): isize => Obj).is_null()) != Some(true) {
+        return Err("An installed Store app did not offer Add to My Library.".into());
+    }
+    if let Some(output) = output.filter(|_| unadopted_preview) {
+        line("Browse your classroom apps.");
+        capture_hidden(output)?;
+    }
+    send!(widgets.2 as Obj, "performClick:", (std::ptr::null_mut()): Obj => ());
+    if screen(|view| view.visible.is_empty()) != Some(true) {
+        return Err("An unadopted installation leaked into the account library.".into());
+    }
+    screen(|view| {
         view.located.insert("opencode".into(), bundle);
+        view.adopted.insert("opencode".into());
+        draw_catalogue(view);
+    });
+    if screen(|view| view.visible.len()) != Some(1) {
+        return Err("An adopted installed app disappeared from My Library.".into());
+    }
+    if let Some(output) = output.filter(|_| library_preview) {
+        line("Open your installed classroom apps.");
+        capture_hidden(output)?;
+    }
+
+    send!(widgets.1 as Obj, "performClick:", (std::ptr::null_mut()): Obj => ());
+    let ready = screen(|view| {
         let doc = send!(view.catalogue as Obj, "documentView" => Obj);
         let row_button = |tag| !send!(doc, "viewWithTag:", (tag): isize => Obj).is_null();
-        let row_actions = row_button(FIRST_TILE) && row_button(FIRST_TILE + 1)
-            && row_button(FIRST_TILE + 2) && !row_button(FIRST_TILE + 3);
-        let state = |tag| !send!(view.detail as Obj, "viewWithTag:", (tag): isize => Obj).is_null();
+        let details_button = |tag| !send!(view.detail as Obj, "viewWithTag:", (tag): isize => Obj).is_null();
         let sign_in_hidden = send!(view.sign_in as Obj, "isHidden" => bool);
-        let next = send!(view.content as Obj, "viewWithTag:", (NEXT_BUILD): isize => Obj);
-        (next as usize, view.search, state(OPEN_APP), state(UPDATE_APP), sign_in_hidden, row_actions)
-    }).ok_or("Native AppKit controls missing.")?;
-    if widgets.0 == 0 || widgets.1 == 0 || !widgets.2 || !widgets.3 || !widgets.4 || !widgets.5 {
-        return Err(format!("Missing native project, search, Open/Update or account controls: {widgets:?}"));
-    }
-    send!(widgets.0 as Obj, "performClick:", (std::ptr::null_mut()): Obj => ());
-    let project_guard = screen(|view| {
-        let status = send!(view.status as Obj, "stringValue" => Obj);
-        send!(status, "isEqualToString:",
-              (string("Open a local coding project before running a Next.js build.")): Obj => bool)
+        let next_build_omitted = send!(view.content as Obj, "viewWithTag:", (8): isize => Obj).is_null();
+        view.visible.len() == 7 && row_button(FIRST_TILE) && row_button(FIRST_TILE + 1)
+            && !row_button(FIRST_TILE + 3) && details_button(OPEN_APP) && details_button(UPDATE_APP)
+            && sign_in_hidden && next_build_omitted && view.icons.len() == 6
     });
-    if project_guard != Some(true) { return Err("Native Next.js project guard missing.".into()); }
-    send!(widgets.1 as Obj, "setStringValue:", (string("krita")): Obj => ());
-    change_search(widgets.1 as Obj);
+    if ready != Some(true) {
+        return Err("Store app icons, installation actions, sign-in, or control visibility failed.".into());
+    }
+
+    send!(widgets.0 as Obj, "setStringValue:", (string("krita")): Obj => ());
+    change_search(widgets.0 as Obj);
     let filtered = screen(|view| (view.visible.len(),
         view.active_app.and_then(|i| view.rows.get(i)).is_some_and(|app| app.title == "Krita"),
         send!(view.detail as Obj, "viewWithTag:", (UPDATE_APP): isize => Obj).is_null()));
-    if filtered != Some((1, true, true)) { return Err("Native app filter did not select Krita.".into()); }
-    send!(widgets.1 as Obj, "setStringValue:", (string("")): Obj => ());
-    change_search(widgets.1 as Obj);
-    if screen(|view| view.visible.len()) != Some(7) {
-        return Err("Native catalogue did not contain seven apps.".into());
-    }
+    if filtered != Some((1, true, true)) { return Err("Store search or unknown version handling failed.".into()); }
+
+    send!(widgets.0 as Obj, "setStringValue:", (string("")): Obj => ());
+    change_search(widgets.0 as Obj);
     screen(|view| {
         view.active_app = Some(0);
         draw_catalogue(view);
     });
-    line("Choose a classroom app.");
-    if args.iter().any(|arg| arg == "--compact-preview") {
+    line("Browse your classroom apps.");
+    if has_flag("--compact-preview") {
         #[repr(C)]
         struct Size { width: f64, height: f64 }
         let window = screen(|view| view.window as Obj).ok_or("Native window unavailable.")?;
@@ -1347,25 +1574,38 @@ unsafe fn smoke_hidden() -> Result<(), String> {
             scroll_from_top(view.catalogue as Obj, 0.0);
         });
     }
-    if let Some(path) = path {
-        if !args.iter().any(|arg| arg == "--signed-out-preview") {
-            capture_hidden(path)?;
-        }
+    if let Some(output) = output.filter(|_| !signed_out_preview && !blank_preview && !library_preview && !unadopted_preview) {
+        capture_hidden(output)?;
     }
+
     let entry = screen(|view| view.rows.first().cloned()).flatten().ok_or("Preview catalogue missing.")?;
     account_changed(None);
     open_library_app(entry, LibraryAction::Open);
-    let denied = screen(|view| {
-        let status = send!(view.status as Obj, "stringValue" => Obj);
-        let value = send!(status, "UTF8String" => *const c_char);
-        !value.is_null() && CStr::from_ptr(value).to_bytes().starts_with(b"Continue with Google")
+    let signed_out = screen(|view| {
+        let value = send!(view.status as Obj, "stringValue" => Obj);
+        let raw = send!(value, "UTF8String" => *const c_char);
+        let account_details = send!(view.account_details as Obj, "stringValue" => Obj);
+        send!(view.store_tab as Obj, "isHidden" => bool)
+            && send!(view.library_tab as Obj, "isHidden" => bool)
+            && send!(account_details, "length" => usize) == 0
+            && view.rows.is_empty() && view.adopted.is_empty()
+            && !raw.is_null() && CStr::from_ptr(raw).to_bytes().starts_with(b"Continue with Google")
     });
-    if denied != Some(true) { return Err("Native launch did not enforce Google sign-in.".into()); }
+    if signed_out != Some(true) { return Err("Native launch or account visibility did not enforce sign-in.".into()); }
+    // The workspace action must still require an authenticated session.
+    let target = screen(|view| send!(view.content as Obj, "viewWithTag:", (WORKSPACE): isize => Obj))
+        .filter(|button| !button.is_null()).ok_or("Native pilot workspace action missing.")?;
+    action(std::ptr::null_mut(), std::ptr::null_mut(), target);
+    let denied = screen(|view| {
+        let value = send!(view.status as Obj, "stringValue" => Obj);
+        send!(value, "isEqualToString:", (string("Sign in to Classroom before opening the pilot workspace.")): Obj => bool)
+    });
+    if denied != Some(true) { return Err("Workspace action did not enforce sign-in.".into()); }
+
     drop(cleanup);
-    println!("Native AppKit preview passed seven entries, search, installed row Open, Open/Update separation, Google enforcement and local project selection guard. No network calls.");
+    println!("Native AppKit Store and My Library passed: seven apps, six vendor icons, search, shared inventory, fresh and adopted state, Open/Update, private sign-out, and no Next.js button. No network calls.");
     Ok(())
 }
-
 
 struct TemporaryBundle(PathBuf);
 

@@ -5532,3 +5532,8 @@ authorization of the copyright holder.
    See the License for the specific language governing permissions and
    limitations under the License.
 
+
+Classroom application icons identify their respective products. The OpenCode, Arduino IDE,
+Blender and Processing icons come from the publishers' application bundles. Visual
+Studio Code's icon is from https://code.visualstudio.com/brand and Godot's icon is
+from https://godotengine.org/press/. Product names and marks belong to their owners.

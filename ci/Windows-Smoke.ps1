@@ -19,7 +19,7 @@ try {
     $names = $window.FindAll([Windows.Automation.TreeScope]::Descendants,
                              [Windows.Automation.Condition]::TrueCondition) |
         Where-Object { -not $_.Current.IsOffscreen } | ForEach-Object { $_.Current.Name }
-    foreach ($text in @('Continue with Google','What’s new','Refresh library','Search apps')) {
+    foreach ($text in @('Continue with Google','What’s new','Refresh library','Search apps','TTA Store','Library')) {
         if ($names -notcontains $text) { throw "Expected native window control was missing: $text" }
     }
     if ($names -contains 'Remember on this private PC' -or $names -contains 'Sign out / switch') {

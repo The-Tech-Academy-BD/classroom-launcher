@@ -9,13 +9,13 @@ Use an approved Windows 10 or 11 test PC and record its architecture, OS build, 
 3. Sign in using an authorized disposable enrolled staff or student account. Confirm the correct role and granted project list. In the private-PC test, choose Remember, close, then reopen and check restoration without another Google prompt. In a separate window launched with `--shared`, verify that the saved approval isn’t used and the Remember control stays hidden. Use the launcher’s Sign out control before switching accounts.
 4. On a supervised catalogue fixture, hide a test entry while the library is open. Refresh or attempt to open it. Verify it is unavailable. With an approved disposable account, revoke its device approval and confirm an app action requests new access. Use existing test authority for these changes.
 
-For an assigned student test, search for a teacher-added seventh title, open its details, then switch to a different student. Check that the second account sees its own assignments. Revoke the first assignment, refresh, and confirm the title disappears.
+Using an isolated catalogue, have its owner add a seventh title. Confirm that both a student and a staff account see it in TTA Store. Start with a fresh personal Library, add an installed app, then switch accounts and confirm the second seat has its own Library. Only the catalogue owner should be able to rename, hide or remove the seventh title.
 
 ## Installed apps and setup
 
 Use an authorized installed copy of each app. Verify the path shown on the **Open** confirmation. Try a trusted default install and a machine where the app appears only via App Paths or an absolute PATH directory. Cancel the selection dialog once. Test a harmless wrong executable posing as OpenCode and confirm it can’t launch. Use disposable folders and keep existing application settings intact.
 
-**Get app** offers the current exact WinGet catalog ID for Visual Studio Code, Blender, Arduino IDE and Godot. WinGet verifies the installer according to its catalog and your Windows settings. Processing uses its official publisher page. Custom entries open the vetted publisher page or ask for an already installed local executable. The OpenCode path first offers the pinned 2.4.6 WinGet entry, then an explicit architecture-specific official installer with a pinned hash and publisher signature check, followed by the official browser route. Early source review established that OpenCode’s WinGet availability can vary. Test this fallback without changing Windows security or any applicable device policy.
+**Install** uses a supported exact WinGet package first. On an availability failure, test the verified publisher installer for OpenCode, Visual Studio Code or Blender on x64 or ARM64, or Arduino IDE on x64. Check that cancelling or a Windows security rejection ends the attempt. For titles with no verified installer for the device, including Processing, Godot and custom entries, use the official publisher page. Confirm the app is detected before adding it to the personal Library.
 
 ## Coding and staged files
 
