@@ -6,6 +6,12 @@ Download a ZIP for your device from the [official releases page](https://github.
 
 These GitHub preview packages use unsigned Windows executables and an ad-hoc-signed macOS app without Apple notarization. Keep OS protections enabled and use an existing working launcher if your OS blocks the preview.
 
+## Using the app library
+
+Sign in with your enrolled Google account. Search by app name or purpose. Students see the selection their teacher saved for their account once the school enables assignments. Open an installed app from its library entry. When the school has verified a newer release for your operating system, **Update** appears separately. An unknown version leaves the installed app available.
+
+For the TTA coding connection, select **OpenCode → Coding workspace…**, then choose your approved workspace and local project folder. Plain **Open** starts the installed editor.
+
 ## Build and test from source
 
 Use the locked Cargo dependencies and Rust 1.95. On macOS, install the Apple command-line build tools. On Windows, install the Visual Studio C++ Build Tools with the Windows SDK and matching target architecture.

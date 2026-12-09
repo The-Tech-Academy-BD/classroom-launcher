@@ -1,7 +1,7 @@
 use crate::{
     coding::{self, Project},
     identity::{self, NativeDevice},
-    library::{self, Listing},
+    library::{self, AppStatus, Listing},
 };
 use std::{
     cell::RefCell,
@@ -12,14 +12,14 @@ use std::{
     ptr::{null, null_mut},
     sync::{
         mpsc::{channel, Receiver, Sender},
-        Arc, Mutex,
+        Arc,
     },
     thread,
 };
 
 type Handle = *mut c_void;
 type ResultText = Result<(), String>;
-type Session = Arc<Mutex<NativeDevice>>;
+type Session = Arc<NativeDevice>;
 
 const WM_CREATE: u32 = 1;
 const WM_DESTROY: u32 = 2;
@@ -27,6 +27,7 @@ const WM_PAINT: u32 = 0x0f;
 const WM_CLOSE: u32 = 0x10;
 const WM_COMMAND: u32 = 0x111;
 const WM_TIMER: u32 = 0x113;
+const WM_MOUSEWHEEL: u32 = 0x020a;
 const WM_SETFONT: u32 = 0x30;
 const WS_CHILD: u32 = 0x40000000;
 const WS_VISIBLE: u32 = 0x10000000;
@@ -44,6 +45,11 @@ const ID_SHARED: u16 = 19;
 const ID_CHANGELOG: u16 = 20;
 const ID_MODEL: u16 = 21;
 const ID_WORKSPACE: u16 = 22;
+const ID_NEXT_BUILD: u16 = 23;
+const ID_SEARCH: u16 = 24;
+const ID_CODING: u16 = 25;
+const FIRST_DETAILS: u16 = 130;
+const FIRST_UPDATE: u16 = 140;
 const FIRST_OPEN: u16 = 100;
 const FIRST_GET: u16 = 120;
 
@@ -164,6 +170,7 @@ extern "system" {
     fn GetWindowTextW(hwnd: Handle, text: *mut u16, max: i32) -> i32;
     fn SetWindowTextW(hwnd: Handle, text: *const u16) -> i32;
     fn EnableWindow(hwnd: Handle, enable: i32) -> i32;
+    fn SetFocus(hwnd: Handle) -> Handle;
     fn SendMessageW(hwnd: Handle, msg: u32, w: usize, l: isize) -> isize;
     fn MessageBoxW(hwnd: Handle, text: *const u16, title: *const u16, style: u32) -> i32;
     fn SetTimer(hwnd: Handle, id: usize, millis: u32, cb: Handle) -> usize;
@@ -185,6 +192,9 @@ extern "system" {
     fn SelectObject(dc: Handle, object: Handle) -> Handle;
     fn MoveToEx(dc: Handle, x: i32, y: i32, old: *mut Point) -> i32;
     fn LineTo(dc: Handle, x: i32, y: i32) -> i32;
+    fn StretchDIBits(dc: Handle, x: i32, y: i32, width: i32, height: i32,
+        source_x: i32, source_y: i32, source_width: i32, source_height: i32,
+        pixels: *const u8, bitmap_info: *const u32, use_color: u32, raster_code: u32) -> i32;
 }
 #[link(name = "Kernel32")]
 extern "system" {
@@ -307,30 +317,38 @@ fn pick_application(hwnd: Handle) -> Option<PathBuf> {
 }
 
 enum Event {
-    Catalogue(Result<(Vec<Listing>, Vec<Project>), String>),
+    Catalogue(Result<(Vec<(Listing, AppStatus)>, Vec<Project>), String>),
     SignedIn(Result<Option<(NativeDevice, Vec<Project>)>, String>),
     SignedOut(ResultText),
-    AppReady(Result<(Listing, Option<PathBuf>, Vec<Project>, bool), String>),
+    AppReady(Result<(Listing, AppStatus, Vec<Project>, AppAction), String>),
     ModelOptions(String, Result<Vec<String>, String>),
     SetupDone(Listing, Result<bool, String>, bool),
     StagePlan(Result<(String, PathBuf, coding::StagePlan), String>),
     Staged(Result<u64, String>),
-    Finished(ResultText),
+    NextBuilt(Result<String, String>),
+    EditorStarted,
+    Finished(ResultText, bool),
 }
+#[derive(Clone, Copy)]
+enum AppAction { Open, Install, Update, Details, Coding }
+
 struct Window {
     sender: Sender<Event>,
     receiver: Receiver<Event>,
     shared_only: bool,
     smoke: bool,
-    entries: Vec<Listing>,
+    entries: Vec<(Listing, AppStatus)>,
+    search: String,
+    selected_app: Option<String>,
     approved: bool,
     verified: bool,
     busy: bool,
+    editor_open: bool,
     page: usize,
     projects: Vec<Project>,
     model_project: Option<String>,
     hosted_models: Vec<String>,
-    folder: Option<PathBuf>,
+    folder: Option<(String, PathBuf)>,
     device: Option<Session>,
 }
 thread_local! { static GUI: RefCell<Option<Window>> = const { RefCell::new(None) }; }
@@ -343,10 +361,14 @@ impl Window {
             receiver,
             shared_only,
             smoke,
-            entries: library::placeholders(),
+            entries: if smoke { library::preview_entries() } else { library::placeholders() }.into_iter()
+                .map(|app| (app, AppStatus::default())).collect(),
+            search: String::new(),
+            selected_app: None,
             approved: false,
             verified: false,
             busy: false,
+            editor_open: false,
             page: 0,
             projects: Vec::new(),
             model_project: None,
@@ -355,66 +377,83 @@ impl Window {
             device: None,
         }
     }
-    fn current_app(&self, slot: usize) -> Option<Listing> {
-        self.entries.get(self.page * 6 + slot).cloned()
+    fn visible_entries(&self) -> impl Iterator<Item = &(Listing, AppStatus)> {
+        self.entries.iter().filter(|(app, _)| library::matches_search(app, &self.search))
+    }
+    fn current_app(&self, slot: usize) -> Option<(Listing, AppStatus)> {
+        self.visible_entries().nth(self.page * 6 + slot).cloned()
     }
     fn status(&self, hwnd: Handle, value: &str) {
         label(hwnd, 1004, value);
     }
     fn redraw(&self, hwnd: Handle) {
+        let visible = self.visible_entries().count();
         let signed = self.device.is_some();
         show(hwnd, ID_SIGN_IN, !signed);
         show(hwnd, ID_SIGN_OUT, signed);
         show(hwnd, ID_REMEMBER, !signed && !self.shared_only);
         show(hwnd, ID_SHARED, !signed && !self.shared_only);
         enable(hwnd, ID_SHARED, !self.busy);
-        enable(hwnd, ID_SIGN_IN, !self.busy);
+        enable(hwnd, ID_SIGN_IN, !self.busy && !self.editor_open);
         enable(hwnd, ID_SIGN_OUT, !self.busy);
         enable(hwnd, ID_REMEMBER, !self.busy);
         enable(hwnd, ID_FOLDER, !self.busy);
         enable(hwnd, ID_REFRESH, !self.busy);
+        enable(hwnd, ID_SEARCH, !self.busy);
         enable(
             hwnd,
             ID_MODEL,
             !self.busy && !self.hosted_models.is_empty() && self.verified,
         );
         enable(hwnd, ID_WORKSPACE, !self.busy && self.verified);
-        let write_grant = self
-            .selected_project(hwnd)
-            .is_some_and(|project| project.permissions.contains("write"));
+        enable(hwnd, ID_CODING, !self.busy && !self.editor_open && self.verified && self.approved
+            && self.entries.iter().any(|(app, _)| app.id == "opencode"));
+        let selected = self.selected_project(hwnd);
+        let write_grant = selected.as_ref().is_some_and(|project| project.permissions.contains("write")
+            && self.folder_for(&project.id).is_some());
         enable(
             hwnd,
             ID_STAGE,
-            self.verified && self.folder.is_some() && write_grant && !self.busy,
+            self.verified && write_grant && !self.busy,
         );
+        let build_grant = selected.as_ref().is_some_and(|project| {
+            project.permissions.contains("read") && project.permissions.contains("build")
+                && self.folder_for(&project.id).is_some()
+        });
+        enable(hwnd, ID_NEXT_BUILD, self.verified && build_grant && !self.busy);
         enable(hwnd, ID_PREV, !self.busy && self.page > 0);
         enable(
             hwnd,
             ID_NEXT,
-            !self.busy && (self.page + 1) * 6 < self.entries.len(),
+            !self.busy && (self.page + 1) * 6 < visible,
         );
         label(
             hwnd,
             1006,
-            &format!(
-                "Page {} of {}",
-                self.page + 1,
-                self.entries.len().max(1).div_ceil(6)
-            ),
+            &if visible == 0 { "No apps match".to_owned() } else {
+                format!("Page {} of {} · {visible} apps", self.page + 1, visible.div_ceil(6))
+            },
         );
         for slot in 0..6u16 {
             let app = self.current_app(slot as usize);
             let on = app.is_some();
             for id in [
                 FIRST_OPEN + slot,
-                FIRST_GET + slot,
+                FIRST_DETAILS + slot,
                 200 + slot,
                 210 + slot,
                 220 + slot,
             ] {
                 show(hwnd, id, on);
             }
-            if let Some(app) = app {
+            let usable = on && self.approved && self.verified && !self.busy;
+            show(hwnd, FIRST_GET + slot, app.as_ref().is_some_and(|(_, status)| status.path.is_none()));
+            show(hwnd, FIRST_UPDATE + slot, app.as_ref().is_some_and(|(_, status)| status.update_available));
+            enable(hwnd, FIRST_OPEN + slot, usable);
+            enable(hwnd, FIRST_GET + slot, usable);
+            enable(hwnd, FIRST_UPDATE + slot, usable);
+            enable(hwnd, FIRST_DETAILS + slot, on && !self.busy);
+            if let Some((app, status)) = app {
                 let category = match app.id.as_str() {
                     "opencode" => "CODING",
                     "vscode" => "EDITOR",
@@ -426,16 +465,18 @@ impl Window {
                 };
                 label(hwnd, 220 + slot, category);
                 label(hwnd, 200 + slot, &app.title);
-                label(hwnd, 210 + slot, &app.description);
+                let detail = match status.installed_version {
+                    Some(version) => format!("Installed · {version}"),
+                    None if status.path.is_some() => "Installed · Version unknown".to_owned(),
+                    None => app.description,
+                };
+                label(hwnd, 210 + slot, &detail);
+                label(hwnd, FIRST_OPEN + slot, if status.path.is_some() { "Open" } else { "Choose app…" });
             }
-            let usable = on && self.approved && self.verified && !self.busy;
-            enable(hwnd, FIRST_OPEN + slot, usable);
-            enable(hwnd, FIRST_GET + slot, usable);
         }
         let account = if self.verified {
             self.device
                 .as_ref()
-                .and_then(|device| device.try_lock().ok())
                 .map(|device| {
                     format!(
                         "Signed in as {} · {} · {}",
@@ -485,6 +526,7 @@ impl Window {
                 SendMessageW(combo, 0x014e, index, 0);
             }
         }
+        self.show_folder(hwnd);
     }
     fn selected_project(&self, hwnd: Handle) -> Option<Project> {
         let index = unsafe { SendMessageW(ctrl(hwnd, ID_COMBO), 0x0147, 0, 0) };
@@ -492,6 +534,16 @@ impl Window {
             .ok()
             .and_then(|index| self.projects.get(index))
             .cloned()
+    }
+    fn folder_for(&self, id: &str) -> Option<PathBuf> {
+        self.folder.as_ref().filter(|(project, _)| project == id).map(|(_, folder)| folder.clone())
+    }
+    fn show_folder(&self, hwnd: Handle) {
+        let folder = self.selected_project(hwnd).and_then(|project| self.folder_for(&project.id));
+        label(hwnd, 1003, &folder.map_or_else(
+            || "No local coding folder selected".into(),
+            |path| path.display().to_string(),
+        ));
     }
     fn set_models(&mut self, hwnd: Handle, aliases: Vec<String>) {
         self.hosted_models = aliases;
@@ -528,10 +580,7 @@ impl Window {
         self.redraw(hwnd);
         let tx = self.sender.clone();
         thread::spawn(move || {
-            let result = device
-                .lock()
-                .map_err(|_| "The Classroom session is unavailable.".to_string())
-                .and_then(|device| coding::hosted_models(&device, &project.id));
+            let result = coding::hosted_models(&device, &project.id);
             let _ = tx.send(Event::ModelOptions(project.id, result));
         });
     }
@@ -540,7 +589,6 @@ impl Window {
             .device
             .as_ref()
             .filter(|_| self.verified)
-            .and_then(|device| device.try_lock().ok())
         else {
             return;
         };
@@ -559,17 +607,20 @@ impl Window {
         let (tx, device) = (self.sender.clone(), self.device.clone());
         thread::spawn(move || {
             let result = (|| {
-                let projects = match device {
-                    Some(device) => account_projects(&device)?,
-                    None => vec![],
+                let (entries, projects) = match device {
+                    Some(device) => (library::assigned_entries(&device)?, account_projects(&device)?),
+                    None => (library::entries()?, vec![]),
                 };
-                Ok((library::entries()?, projects))
+                Ok((entries.into_iter().map(|entry| {
+                    let status = library::app_status(&entry);
+                    (entry, status)
+                }).collect(), projects))
             })();
             let _ = tx.send(Event::Catalogue(result));
         });
     }
     fn sign_in(&mut self, hwnd: Handle, restore: bool) {
-        if self.busy {
+        if self.busy || self.editor_open || self.device.is_some() {
             return;
         }
         let remember =
@@ -592,14 +643,14 @@ impl Window {
                 } else {
                     Some(identity::sign_in(remember, browser)?)
                 };
-                let Some(mut identity) = identity else {
+                let Some(identity) = identity else {
                     return Ok(None);
                 };
                 match coding::projects(&identity) {
                     Ok(projects) => Ok(Some((identity, projects))),
                     Err(error) => {
                         if !identity.remembered() {
-                            let _ = identity::sign_out(&mut identity);
+                            let _ = identity::sign_out(&identity);
                         }
                         Err(error)
                     }
@@ -626,14 +677,11 @@ impl Window {
         self.redraw(hwnd);
         let tx = self.sender.clone();
         thread::spawn(move || {
-            let result = device
-                .lock()
-                .map_err(|_| "The Classroom session is unavailable.".to_string())
-                .and_then(|mut identity| identity::sign_out(&mut identity));
+            let result = identity::sign_out(&device);
             let _ = tx.send(Event::SignedOut(result));
         });
     }
-    fn start_action(&mut self, hwnd: Handle, app: Listing, get: bool) {
+    fn start_action(&mut self, hwnd: Handle, app: Listing, action: AppAction) {
         let Some(device) = self
             .device
             .clone()
@@ -641,6 +689,7 @@ impl Window {
         else {
             return;
         };
+        self.selected_app = Some(app.id.clone());
         self.busy = true;
         self.status(
             hwnd,
@@ -648,12 +697,16 @@ impl Window {
         );
         self.redraw(hwnd);
         let tx = self.sender.clone();
+        let prior = self.entries.iter().find(|(entry, _)| entry.id == app.id)
+            .and_then(|(_, status)| status.path.clone());
         thread::spawn(move || {
             let result = (|| {
                 let projects = account_projects(&device)?;
-                let app = library::refresh_listing(&app)?;
-                let path = if get { None } else { library::discover(&app) };
-                Ok((app, path, projects, get))
+                let app = library::refresh_assigned_listing(&device, &app)?;
+                let status = if let Some(path) = prior.and_then(|prior| library::safe_executable(&app, &prior).ok()) {
+                    library::status_for_path(&app, Some(path))
+                } else { library::app_status(&app) };
+                Ok((app, status, projects, action))
             })();
             let _ = tx.send(Event::AppReady(result));
         });
@@ -676,7 +729,7 @@ impl Window {
         thread::spawn(move || {
             let result = (|| {
                 account_projects(&device)?;
-                library::refresh_listing(&app)?;
+                library::refresh_assigned_listing(&device, &app)?;
                 if vendor {
                     library::verified_opencode_installer()
                 } else {
@@ -685,6 +738,17 @@ impl Window {
             })();
             let _ = tx.send(Event::SetupDone(app, result, vendor));
         });
+    }
+    fn show_details(hwnd: Handle, app: &Listing, status: &AppStatus) {
+        let installed = status.installed_version.as_deref().unwrap_or(if status.path.is_some() { "Unknown version" } else { "Not detected" });
+        let published = status.latest_version.as_deref().unwrap_or("Unknown");
+        ask(hwnd, &app.title, &format!("{}
+
+Installed: {installed}
+Published: {published}
+
+Publisher
+{}", app.description, app.publisher_url), 0x40);
     }
     fn get(&mut self, hwnd: Handle, app: Listing) {
         if !library::can_winget(&app) {
@@ -701,10 +765,15 @@ impl Window {
             _=>{}
         }
     }
-    fn open(&mut self, hwnd: Handle, app: Listing, path: Option<PathBuf>) {
+    fn open(&mut self, hwnd: Handle, app: Listing, path: Option<PathBuf>, coding: bool) {
+        if coding && self.editor_open {
+            self.status(hwnd, "Return to the current OpenCode window, or close it to open another.");
+            return;
+        }
+        let discovered = path.is_some();
         if path.is_none() {
             match ask(hwnd,&app.title,
-                "No supported app was found. Yes: choose an installed executable. No: see installation options.",
+                "No installed app was found. Yes: choose an executable on this PC. No: see installation options.",
                 0x123) {
                 6 => {}
                 7 => { self.get(hwnd,app); return; }
@@ -721,7 +790,8 @@ impl Window {
                 return;
             }
         };
-        if ask(
+        let approved = app.id == "opencode" || discovered && library::verified_direct_open(&app, &path);
+        if !approved && ask(
             hwnd,
             &format!("Open {}", app.title),
             &format!("Open this local application?\n\n{}", path.display()),
@@ -730,11 +800,20 @@ impl Window {
         {
             return;
         }
-        if app.id != "opencode" {
+        if !coding {
             match library::open_program(&app, &path) {
-                Ok(()) => self.status(hwnd, &format!("Opened {}.", app.title)),
+                Ok(()) => {
+                    if let Some(entry) = self.entries.iter_mut().find(|(entry, _)| entry.id == app.id) {
+                        entry.1 = library::status_for_path(&app, Some(path));
+                    }
+                    self.status(hwnd, &format!("Opened {}.", app.title));
+                }
                 Err(error) => self.status(hwnd, &error),
             }
+            return;
+        }
+        if let Err(error) = library::check_coding_editor(&path) {
+            self.status(hwnd, &error);
             return;
         }
         let Some(project) = self.selected_project(hwnd) else {
@@ -747,12 +826,8 @@ impl Window {
         let Some(device) = self.device.clone() else {
             return;
         };
-        let remembered = device.try_lock().ok().and_then(|device| {
-            coding::remembered_folder(&device, &project.id)
-                .ok()
-                .flatten()
-        });
-        let Some(folder) = self.folder.clone().or(remembered) else {
+        let remembered = coding::remembered_folder(&device, &project.id).ok().flatten();
+        let Some(folder) = self.folder_for(&project.id).or(remembered) else {
             self.status(
                 hwnd,
                 "Choose a local coding folder first. Nothing was sent to staging.",
@@ -760,8 +835,9 @@ impl Window {
             return;
         };
         label(hwnd, 1003, &folder.display().to_string());
+        self.folder = Some((project.id.clone(), folder.clone()));
         let index = unsafe { SendMessageW(ctrl(hwnd, ID_MODEL), 0x0147, 0, 0) };
-        let mut model = "staff-local".to_string();
+        let mut model = None;
         if index > 0 && self.model_project.as_deref() == Some(project.id.as_str()) {
             let Some(alias) = self.hosted_models.get(index as usize - 1) else {
                 return;
@@ -770,7 +846,7 @@ impl Window {
             if ask(hwnd, "Confirm hosted AI", &prompt, 0x124) != 6 {
                 return;
             }
-            model = alias.clone();
+            model = Some(alias.clone());
         }
         // A hosted selection and its consent apply only to this launch.
         unsafe {
@@ -779,32 +855,50 @@ impl Window {
         self.busy = true;
         self.status(
             hwnd,
-            "Starting OpenCode in the selected folder. Close it to return to Classroom.",
+            "Starting OpenCode in your selected folder…",
         );
         self.redraw(hwnd);
         let tx = self.sender.clone();
         thread::spawn(move || {
-            let result = device
-                .lock()
-                .map_err(|_| "The Classroom session is unavailable.".to_string())
-                .and_then(|device| {
-                    if model == "staff-local" {
-                        coding::launch_project(&device, project, folder, path)
-                    } else {
-                        coding::launch_project_with_model(&device, project, folder, path, &model)
-                    }
-                });
-            let _ = tx.send(Event::Finished(result));
+            let mut started = false;
+            let result = coding::launch_project(&device, project, folder, path, model.as_deref(), || {
+                started = true;
+                let _ = tx.send(Event::EditorStarted);
+            });
+            let _ = tx.send(Event::Finished(result, started));
+        });
+    }
+    fn next_build(&mut self, hwnd: Handle) {
+        let (Some(device), Some(project)) = (self.device.clone(), self.selected_project(hwnd)) else { return; };
+        let Some(folder) = self.folder_for(&project.id) else { return; };
+        if !self.verified || !project.permissions.contains("build") || !project.permissions.contains("read") {
+            return;
+        }
+        let plan = match coding::plan_next_build(&folder) {
+            Ok(plan) => plan,
+            Err(error) => { self.status(hwnd, &error); return; }
+        };
+        let details = format!(
+            "Run a Next.js production build in this local app?\n\n{}\n\nOnly continue if you trust this project. This runs project JavaScript with the installed Node and Next.js packages. Classroom does not install packages or upload files. The project's code can access resources available to your Windows user.",
+            plan.folder.display()
+        );
+        if ask(hwnd, "Run local Next.js production build", &details, 0x124) != 6 { return; }
+        self.busy = true;
+        self.status(hwnd, "Running the confirmed local Next.js production build…");
+        self.redraw(hwnd);
+        let tx = self.sender.clone();
+        thread::spawn(move || {
+            let result = (|| {
+                let _lock = coding::authorize_local_build(&device, &project.id, &folder)?;
+                if !device.active() { return Err("Sign in to this Classroom project again.".into()); }
+                coding::run_next_build(plan)
+            })();
+            let _ = tx.send(Event::NextBuilt(result));
         });
     }
     fn review_stage(&mut self, hwnd: Handle) {
-        let (Some(device), Some(project), Some(folder)) = (
-            self.device.clone(),
-            self.selected_project(hwnd),
-            self.folder.clone(),
-        ) else {
-            return;
-        };
+        let (Some(device), Some(project)) = (self.device.clone(), self.selected_project(hwnd)) else { return; };
+        let Some(folder) = self.folder_for(&project.id) else { return; };
         if !self.verified || !project.permissions.contains("write") {
             return;
         }
@@ -816,10 +910,7 @@ impl Window {
         self.redraw(hwnd);
         let tx = self.sender.clone();
         thread::spawn(move || {
-            let result = device
-                .lock()
-                .map_err(|_| "The Classroom session is unavailable.".to_string())
-                .and_then(|device| coding::plan_stage(&device, &project.id, &folder))
+            let result = coding::plan_stage(&device, &project.id, &folder)
                 .map(|plan| (project.id, folder, plan));
             let _ = tx.send(Event::StagePlan(result));
         });
@@ -849,22 +940,19 @@ impl Window {
         self.redraw(hwnd);
         let tx = self.sender.clone();
         thread::spawn(move || {
-            let result = device
-                .lock()
-                .map_err(|_| "The Classroom session is unavailable.".to_string())
-                .and_then(|device| coding::stage_project(&device, &id, &folder, plan));
+            let result = coding::stage_project(&device, &id, &folder, plan);
             let _ = tx.send(Event::Staged(result));
         });
     }
     fn progress(&mut self, hwnd: Handle) {
         while let Ok(event) = self.receiver.try_recv() {
-            self.busy = false;
+            if !matches!(&event, Event::Finished(_, true)) { self.busy = false; }
             match event {
                 Event::Catalogue(Ok((entries, projects))) => {
                     self.approved = true;
                     self.verified = self.device.is_some();
                     self.entries = entries;
-                    self.page = self.page.min(self.entries.len().max(1).div_ceil(6) - 1);
+                    self.page = self.page.min(self.visible_entries().count().max(1).div_ceil(6) - 1);
                     self.project_options(hwnd, projects);
                     self.status(
                         hwnd,
@@ -883,6 +971,10 @@ impl Window {
                 Event::Catalogue(Err(error)) => {
                     self.approved = false;
                     self.verified = false;
+                    if self.device.is_some() {
+                        self.entries.clear();
+                        self.page = 0;
+                    }
                     self.status(
                         hwnd,
                         &format!("{error} App controls stay disabled until Refresh succeeds."),
@@ -890,7 +982,7 @@ impl Window {
                 }
                 Event::SignedIn(Ok(Some((device, projects)))) => {
                     self.verified = true;
-                    self.device = Some(Arc::new(Mutex::new(device)));
+                    self.device = Some(Arc::new(device));
                     self.project_options(hwnd, projects);
                     self.load_catalogue(hwnd);
                 }
@@ -902,6 +994,10 @@ impl Window {
                 Event::SignedOut(Ok(())) => {
                     self.device = None;
                     self.verified = false;
+                    self.approved = false;
+                    self.selected_app = None;
+                    self.entries = library::placeholders().into_iter().map(|app| (app, AppStatus::default())).collect();
+                    self.page = 0;
                     self.folder = None;
                     label(hwnd, 1003, "No local coding folder selected");
                     self.project_options(hwnd, Vec::new());
@@ -910,18 +1006,34 @@ impl Window {
                     unsafe {
                         SendMessageW(ctrl(hwnd, ID_REMEMBER), 0xf1, 0, 0);
                     }
-                    self.status(
-                        hwnd,
-                        "Signed out of Classroom. Sign out of Google separately on a shared PC.",
-                    );
-                }
-                Event::SignedOut(Err(error)) => self.status(hwnd, &error),
-                Event::AppReady(Ok((app, path, projects, get))) => {
-                    self.project_options(hwnd, projects);
-                    if get {
-                        self.get(hwnd, app)
+                    unsafe { SetFocus(ctrl(hwnd, ID_SIGN_IN)); }
+                    self.status(hwnd, if self.editor_open {
+                        "Signed out. Close OpenCode before switching accounts."
                     } else {
-                        self.open(hwnd, app, path)
+                        "Signed out of Classroom. Sign out of Google separately on a shared PC."
+                    });
+                }
+                Event::SignedOut(Err(error)) => {
+                    self.verified = false;
+                    self.status(hwnd, &format!("{error} Local access is closed. Retry Sign out."));
+                }
+                Event::AppReady(Ok((app, status, projects, action))) => {
+                    self.project_options(hwnd, projects);
+                    if let Some(entry) = self.entries.iter_mut().find(|(entry, _)| entry.id == app.id) {
+                        entry.1 = status.clone();
+                    }
+                    match action {
+                        AppAction::Install if status.path.is_none() => self.get(hwnd, app),
+                        AppAction::Install | AppAction::Open => self.open(hwnd, app, status.path, false),
+                        AppAction::Coding => self.open(hwnd, app, status.path, true),
+                        AppAction::Details => Self::show_details(hwnd, &app, &status),
+                        AppAction::Update if status.update_available => {
+                            if ask(hwnd, &format!("Update {}", app.title),
+                                "Open the official publisher page to install the newer version?", 0x124) == 6 {
+                                if let Err(error) = browser(library::update_publisher(&app)) { self.status(hwnd, &error); }
+                            }
+                        }
+                        AppAction::Update => self.status(hwnd, "A newer version could not be verified. Use Open for your installed app."),
                     }
                 }
                 Event::ModelOptions(id, result) => {
@@ -971,11 +1083,26 @@ impl Window {
                     hwnd,
                     &format!("Private staging confirmed revision {revision}."),
                 ),
-                Event::Finished(Ok(())) => self.status(
-                    hwnd,
-                    "OpenCode closed. Your local project stays in its chosen folder.",
-                ),
-                Event::Finished(Err(error)) => self.status(hwnd, &error),
+                Event::NextBuilt(result) => match result {
+                    Ok(summary) => self.status(hwnd, &summary),
+                    Err(error) => {
+                        self.status(hwnd, "The local Next.js production build did not complete.");
+                        ask(hwnd, "Local Next.js build output", &error, 0x40);
+                    }
+                },
+                Event::EditorStarted => {
+                    self.editor_open = true;
+                    self.status(hwnd, "OpenCode is open. You can still use the Classroom library.");
+                }
+                Event::Finished(result, _) => {
+                    self.editor_open = false;
+                    if !self.busy {
+                        match result {
+                            Ok(()) => self.status(hwnd, "OpenCode closed. Your local project stays in its chosen folder."),
+                            Err(error) => self.status(hwnd, &error),
+                        }
+                    }
+                }
             }
             self.redraw(hwnd);
         }
@@ -983,10 +1110,7 @@ impl Window {
 }
 
 fn account_projects(session: &Session) -> Result<Vec<Project>, String> {
-    let device = session
-        .lock()
-        .map_err(|_| "The Classroom session is unavailable.".to_string())?;
-    coding::projects(&device)
+    coding::projects(session)
 }
 
 fn child(
@@ -1026,13 +1150,13 @@ fn populate(hwnd: Handle) {
         "STATIC",
         &format!("TTA Classroom  /  App library  ·  {}", crate::VERSION),
         1001,
-        25,
+        191,
         22,
-        540,
+        360,
         28,
         0,
     );
-    child(hwnd, "STATIC", "Signed out", 1000, 25, 55, 540, 23, 0);
+    child(hwnd, "STATIC", "Signed out", 1000, 191, 55, 335, 23, 0);
     child(
         hwnd,
         "BUTTON",
@@ -1177,9 +1301,12 @@ fn populate(hwnd: Handle) {
         29,
         WS_TABSTOP,
     );
+    child(hwnd, "STATIC", "Search apps", 1008, 24, 246, 108, 24, 0);
+    child(hwnd, "EDIT", "", ID_SEARCH, 133, 243, 546, 29, WS_TABSTOP | 0x00800000 | 0x80);
+    child(hwnd, "BUTTON", "Coding workspace…", ID_CODING, 695, 243, 179, 29, WS_TABSTOP);
     for slot in 0..6u16 {
         let x = 24 + 289 * i32::from(slot % 3);
-        let y = 246 + 160 * i32::from(slot / 3);
+        let y = 281 + 160 * i32::from(slot / 3);
         child(hwnd, "STATIC", "", 220 + slot, x + 12, y + 15, 177, 20, 0);
         child(hwnd, "STATIC", "", 200 + slot, x + 12, y + 47, 244, 24, 0);
         child(hwnd, "STATIC", "", 210 + slot, x + 12, y + 78, 250, 36, 0);
@@ -1190,36 +1317,33 @@ fn populate(hwnd: Handle) {
             FIRST_OPEN + slot,
             x + 12,
             y + 111,
-            112,
+            94,
             30,
             WS_TABSTOP,
         );
-        child(
-            hwnd,
-            "BUTTON",
-            "Get app",
-            FIRST_GET + slot,
-            x + 133,
-            y + 111,
-            112,
-            30,
-            WS_TABSTOP,
-        );
+        for (id, caption, offset) in [
+            (FIRST_GET, "Install", 111),
+            (FIRST_UPDATE, "Update", 111),
+            (FIRST_DETAILS, "Details", 186),
+        ] {
+            child(hwnd, "BUTTON", caption, id + slot, x + offset, y + 111, 70, 30, WS_TABSTOP);
+        }
     }
     child(
-        hwnd, "BUTTON", "Previous", ID_PREV, 24, 575, 108, 28, WS_TABSTOP,
+        hwnd, "BUTTON", "Previous", ID_PREV, 24, 610, 108, 28, WS_TABSTOP,
     );
     child(
-        hwnd, "BUTTON", "Next", ID_NEXT, 142, 575, 108, 28, WS_TABSTOP,
+        hwnd, "BUTTON", "Next", ID_NEXT, 142, 610, 108, 28, WS_TABSTOP,
     );
-    child(hwnd, "STATIC", "", 1006, 272, 581, 180, 24, 0);
+    child(hwnd, "STATIC", "", 1006, 272, 616, 205, 24, 0);
+    child(hwnd, "BUTTON", "Build Next.js…", ID_NEXT_BUILD, 480, 610, 240, 28, WS_TABSTOP);
     child(
         hwnd,
         "BUTTON",
         "What’s new",
         ID_CHANGELOG,
         748,
-        575,
+        610,
         126,
         28,
         WS_TABSTOP,
@@ -1230,7 +1354,7 @@ fn populate(hwnd: Handle) {
         "Checking the school catalogue…",
         1004,
         25,
-        620,
+        655,
         850,
         52,
         0,
@@ -1247,6 +1371,18 @@ fn panel(dc: Handle, color: u32, x: i32, y: i32, width: i32, height: i32) {
         let brush = CreateSolidBrush(color);
         FillRect(dc, &rect, brush);
         DeleteObject(brush);
+    }
+}
+
+fn brand_logo(dc: Handle) {
+    let logo = include_bytes!("../assets/tta-logo.bmp");
+    let mut info = [0u32; 10];
+    for (word, bytes) in info.iter_mut().zip(logo[14..54].chunks_exact(4)) {
+        *word = u32::from_le_bytes(bytes.try_into().expect("embedded BMP header"));
+    }
+    unsafe {
+        StretchDIBits(dc, 26, 21, 144, 61, 0, 0, 256, 108, logo[54..].as_ptr(),
+            info.as_ptr(), 0, 0x00cc0020);
     }
 }
 
@@ -1323,7 +1459,7 @@ fn illustration(dc: Handle, slot: usize, x: i32, y: i32) {
 unsafe extern "system" fn window_proc(hwnd: Handle, msg: u32, w: usize, l: isize) -> isize {
     if msg == 0x138 {
         SetBkMode(w as Handle, 1);
-        SetTextColor(w as Handle, 0x00514321);
+        SetTextColor(w as Handle, 0x00201f23);
         return GetStockObject(5) as isize;
     }
     if msg == WM_PAINT {
@@ -1331,16 +1467,24 @@ unsafe extern "system" fn window_proc(hwnd: Handle, msg: u32, w: usize, l: isize
         let dc = BeginPaint(hwnd, &mut paint);
         let mut rect: Rect = zeroed();
         GetClientRect(hwnd, &mut rect);
-        panel(dc, 0x00f9f4ef, 0, 0, rect.right, rect.bottom);
-        panel(dc, 0x00fff5e9, 14, 12, 870, 137);
+        panel(dc, 0x00f9f7f5, 0, 0, rect.right, rect.bottom);
+        panel(dc, 0x00ffffff, 14, 12, 870, 137);
+        panel(dc, 0x0046e2ee, 14, 12, 870, 4);
+        brand_logo(dc);
         for (slot, tint) in [
-            0x00fbdce5, 0x00fae9d2, 0x00dbeafb, 0x00e4f7dc, 0x00f5e4ee, 0x00f1ebd6,
+            0x00f1e5be, 0x00dff6ff, 0x00efdcd6, 0x00dff6ff, 0x00efdcd6, 0x00f1e5be,
         ]
         .into_iter()
         .enumerate()
         {
             let x = 24 + 289 * (slot % 3) as i32;
-            let y = 246 + 160 * (slot / 3) as i32;
+            let y = 281 + 160 * (slot / 3) as i32;
+            let selected = GUI.with(|cell| cell.try_borrow().ok().is_some_and(|current| {
+                current.as_ref().is_some_and(|view| {
+                    view.current_app(slot).is_some_and(|(app, _)| view.selected_app.as_deref() == Some(app.id.as_str()))
+                })
+            }));
+            if selected { panel(dc, 0x00a38d4f, x - 2, y - 2, 277, 155); }
             panel(dc, tint, x, y, 273, 151);
             illustration(dc, slot, x + 214, y + 15);
         }
@@ -1352,7 +1496,7 @@ unsafe extern "system" fn window_proc(hwnd: Handle, msg: u32, w: usize, l: isize
         PostQuitMessage(0);
         return 0;
     }
-    if matches!(msg, WM_CREATE | WM_COMMAND | WM_TIMER | WM_CLOSE) {
+    if matches!(msg, WM_CREATE | WM_COMMAND | WM_TIMER | WM_CLOSE | WM_MOUSEWHEEL) {
         let outcome=GUI.with(|cell| {
             let mut data=cell.try_borrow_mut().ok()?;
             let model=data.as_mut()?;
@@ -1368,16 +1512,29 @@ unsafe extern "system" fn window_proc(hwnd: Handle, msg: u32, w: usize, l: isize
                     }
                 }
                 WM_TIMER=>model.progress(hwnd),
+                WM_MOUSEWHEEL if !model.busy => {
+                    let delta = ((w >> 16) & 0xffff) as i16;
+                    if delta > 0 { model.page = model.page.saturating_sub(1); }
+                    else if delta < 0 && (model.page + 1) * 6 < model.visible_entries().count() { model.page += 1; }
+                    model.redraw(hwnd);
+                }
                 WM_CLOSE=>{
-                    if model.busy {
-                        model.status(hwnd,"Finish the current operation before closing Classroom.");
-                    } else if model.device.as_ref().and_then(|device|device.try_lock().ok()).is_some_and(|device|!device.remembered()) {
+                    if model.busy || model.editor_open {
+                        model.status(hwnd,"Finish the current operation or close OpenCode before closing Classroom.");
+                    } else if model.device.as_ref().is_some_and(|device|!device.remembered()) {
                         model.sign_out(hwnd);
                     } else {DestroyWindow(hwnd);}
                 }
                 WM_COMMAND if !model.busy=>{
                     let id=(w&0xffff) as u16;
                     match id {
+                        ID_SEARCH if (w>>16)&0xffff==0x0300 => {
+                            let mut input = [0u16; 160];
+                            let size = GetWindowTextW(ctrl(hwnd, ID_SEARCH), input.as_mut_ptr(), input.len() as i32);
+                            model.search = String::from_utf16_lossy(&input[..size.max(0) as usize]);
+                            model.page = 0;
+                            model.redraw(hwnd);
+                        }
                         ID_SIGN_IN=>model.sign_in(hwnd,false),
                         ID_SIGN_OUT=>model.sign_out(hwnd),
                         ID_SHARED=>{
@@ -1388,18 +1545,44 @@ unsafe extern "system" fn window_proc(hwnd: Handle, msg: u32, w: usize, l: isize
                         ID_REFRESH=>model.load_catalogue(hwnd),
                         ID_CHANGELOG=>{ask(hwnd,&format!("TTA Classroom {}",crate::VERSION),crate::CHANGELOG,0x40);},
                         ID_STAGE=>model.review_stage(hwnd),
-                        ID_COMBO if (w>>16)&0xffff==1=>model.load_models(hwnd),
-                        ID_WORKSPACE=>model.open_workspace(hwnd),
-                        ID_PREV if model.page>0=>{model.page-=1; model.redraw(hwnd);}
-                        ID_NEXT if (model.page+1)*6<model.entries.len()=>{model.page+=1; model.redraw(hwnd);}
-                        ID_FOLDER=>if let Some(folder)=pick_folder(hwnd) {
-                            label(hwnd,1003,&folder.display().to_string());
-                            model.status(hwnd,"Local folder selected. Uploads require a separate explicit action.");
-                            model.folder=Some(folder);
-                            model.redraw(hwnd);
+                        ID_NEXT_BUILD=>model.next_build(hwnd),
+                        ID_COMBO if (w>>16)&0xffff==1=>{
+                            model.show_folder(hwnd);
+                            model.load_models(hwnd);
                         },
-                        FIRST_OPEN..=105=>if let Some(app)=model.current_app((id-FIRST_OPEN) as usize) {model.start_action(hwnd,app,false);},
-                        FIRST_GET..=125=>if let Some(app)=model.current_app((id-FIRST_GET) as usize) {model.start_action(hwnd,app,true);},
+                        ID_WORKSPACE=>model.open_workspace(hwnd),
+                        ID_CODING=>if let Some((app,_))=model.entries.iter().find(|(app,_)| app.id == "opencode").cloned() {
+                            model.start_action(hwnd,app,AppAction::Coding);
+                        },
+                        ID_PREV if model.page>0=>{model.page-=1; model.redraw(hwnd);}
+                        ID_NEXT if (model.page+1)*6<model.visible_entries().count()=>{model.page+=1; model.redraw(hwnd);}
+                        ID_FOLDER=>if let Some(project)=model.selected_project(hwnd) {
+                            if let Some(folder)=pick_folder(hwnd) {
+                                model.folder=Some((project.id,folder));
+                                model.show_folder(hwnd);
+                                model.status(hwnd,"Local folder selected. Uploads require a separate explicit action.");
+                                model.redraw(hwnd);
+                            }
+                        } else {
+                            model.status(hwnd,"Choose an approved coding workspace first.");
+                        },
+                        FIRST_OPEN..=105=>if let Some((app,_))=model.current_app((id-FIRST_OPEN) as usize) {
+                            model.start_action(hwnd,app,AppAction::Open);
+                        },
+                        FIRST_GET..=125=>if let Some((app,_))=model.current_app((id-FIRST_GET) as usize) {
+                            model.start_action(hwnd,app,AppAction::Install);
+                        },
+                        FIRST_DETAILS..=135=>if let Some((app,status))=model.current_app((id-FIRST_DETAILS) as usize) {
+                            if model.device.is_some() { model.start_action(hwnd,app,AppAction::Details); }
+                            else {
+                                model.selected_app = Some(app.id.clone());
+                                model.redraw(hwnd);
+                                Window::show_details(hwnd,&app,&status);
+                            }
+                        },
+                        FIRST_UPDATE..=145=>if let Some((app,status))=model.current_app((id-FIRST_UPDATE) as usize) {
+                            if status.update_available { model.start_action(hwnd,app,AppAction::Update); }
+                        },
                         _=>{}
                     }
                 }
@@ -1421,7 +1604,7 @@ unsafe fn verify_hidden_controls(hwnd: Handle) -> ResultText {
         let handle = ctrl(hwnd, id);
         !handle.is_null() && GetWindowLongW(handle, -16) as u32 & WS_VISIBLE != 0
     };
-    for id in [ID_SIGN_IN, ID_FOLDER, ID_REFRESH, ID_CHANGELOG] {
+    for id in [ID_SIGN_IN, ID_FOLDER, ID_REFRESH, ID_CHANGELOG, ID_SEARCH] {
         if !visible(id) {
             return Err(format!("Expected Classroom control {id} is missing."));
         }
@@ -1431,16 +1614,24 @@ unsafe fn verify_hidden_controls(hwnd: Handle) -> ResultText {
             return Err(format!("Signed-out shared Classroom control {id} is incorrect."));
         }
     }
+    let control_text = |id| {
+        let mut buffer = [0; 128];
+        let count = GetWindowTextW(ctrl(hwnd, id), buffer.as_mut_ptr(), buffer.len() as i32) as usize;
+        String::from_utf16_lossy(&buffer[..count])
+    };
+    if !visible(ID_NEXT_BUILD)
+        || control_text(ID_NEXT_BUILD) != "Build Next.js…"
+        || IsWindowEnabled(ctrl(hwnd, ID_NEXT_BUILD)) != 0
+    {
+        return Err("Signed-out Classroom Build Next.js control is incorrect.".into());
+    }
     let placeholders = library::placeholders();
     if placeholders.len() != 6 {
         return Err("Expected six built-in classroom apps.".into());
     }
     for (slot, app) in placeholders.iter().enumerate() {
         let slot = slot as u16;
-        let title = ctrl(hwnd, 200 + slot);
-        let mut buffer = [0; 128];
-        let count = GetWindowTextW(title, buffer.as_mut_ptr(), buffer.len() as i32) as usize;
-        if !visible(200 + slot) || String::from_utf16_lossy(&buffer[..count]) != app.title {
+        if !visible(200 + slot) || control_text(200 + slot) != app.title {
             return Err(format!("Missing Classroom tile {}.", app.title));
         }
         for id in [FIRST_OPEN + slot, FIRST_GET + slot] {
@@ -1448,6 +1639,29 @@ unsafe fn verify_hidden_controls(hwnd: Handle) -> ResultText {
                 return Err(format!("Signed-out Classroom tile action {id} is incorrect."));
             }
         }
+    }
+    if visible(FIRST_UPDATE) { return Err("An unknown version incorrectly offers Update.".into()); }
+    if !visible(ID_NEXT) || IsWindowEnabled(ctrl(hwnd, ID_NEXT)) == 0 {
+        return Err("The seventh Classroom title cannot be reached.".into());
+    }
+    SendMessageW(hwnd, WM_COMMAND, ID_NEXT as usize, 0);
+    if control_text(200) != "Krita" { return Err("The second library page did not open.".into()); }
+    SetWindowTextW(ctrl(hwnd, ID_SEARCH), wide("Blender").as_ptr());
+    if control_text(200) != "Blender" || visible(201) {
+        return Err("Searching did not isolate the matching installed app tile.".into());
+    }
+    GUI.with(|cell| {
+        let mut data = cell.borrow_mut();
+        let view = data.as_mut().expect("initialized Classroom window");
+        let (_, blender) = view.entries.iter_mut().find(|(app, _)| app.id == "blender").expect("fixture Blender");
+        blender.path = Some(PathBuf::from(r"C:\fixture\blender.exe"));
+        blender.installed_version = Some("4.1".into());
+        blender.latest_version = Some("4.2".into());
+        blender.update_available = true;
+        view.redraw(hwnd);
+    });
+    if !visible(FIRST_UPDATE) || visible(FIRST_GET) || control_text(FIRST_OPEN) != "Open" {
+        return Err("An older installed app must show Open and a separate Update action.".into());
     }
     Ok(())
 }
@@ -1486,7 +1700,7 @@ pub fn run() -> ResultText {
                 i32::MIN,
                 i32::MIN,
                 910,
-                716,
+                750,
                 null_mut(),
                 null_mut(),
                 instance,
@@ -1501,6 +1715,7 @@ pub fn run() -> ResultText {
                 return result;
             }
             ShowWindow(hwnd, 5);
+            SetFocus(ctrl(hwnd, ID_SIGN_IN));
             UpdateWindow(hwnd);
             let mut msg: Msg = zeroed();
             loop {

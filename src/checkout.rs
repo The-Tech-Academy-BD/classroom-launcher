@@ -13,7 +13,7 @@ const FILE_LIMIT: usize = 96 * 1024;
 const PROJECT_LIMIT: usize = 512 * 1024;
 const MAX_FILES: usize = 80;
 const SUFFIXES: &[&str] = &["html", "css", "js", "mjs", "cjs", "json", "py", "md", "txt", "ts", "tsx", "jsx", "java", "ino"];
-const EXCLUDED_DIRS: &[&str] = &["node_modules", "dist", "build", "coverage", "target", "venv", "credentials", "keys", "tokens"];
+const EXCLUDED_DIRS: &[&str] = &["node_modules", "dist", "build", "out", "coverage", "target", "venv", "credentials", "keys", "tokens"];
 
 pub(crate) struct Checkout {
     folder: PathBuf,
@@ -111,7 +111,7 @@ pub(crate) fn atomic(path: &Path, content: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn selected_root(path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn selected_root(path: &Path) -> Result<PathBuf, String> {
     if !path.is_absolute() || path.parent().is_none() {
         return Err("Choose a dedicated local project folder.".into());
     }

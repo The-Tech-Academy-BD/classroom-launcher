@@ -19,14 +19,13 @@ try {
     $names = $window.FindAll([Windows.Automation.TreeScope]::Descendants,
                              [Windows.Automation.Condition]::TrueCondition) |
         Where-Object { -not $_.Current.IsOffscreen } | ForEach-Object { $_.Current.Name }
-    foreach ($text in @('Continue with Google','Choose local folder…','What’s new','Refresh library','OpenCode',
-                       'Visual Studio Code','Blender','Arduino IDE','Processing','Godot')) {
+    foreach ($text in @('Continue with Google','What’s new','Refresh library','Search apps')) {
         if ($names -notcontains $text) { throw "Expected native window control was missing: $text" }
     }
     if ($names -contains 'Remember on this private PC' -or $names -contains 'Sign out / switch') {
         throw 'The unsigned-in shared-PC window exposed private or active-account controls.'
     }
-    Write-Output 'Native startup, catalogue placeholders and shared-PC controls passed.'
+    Write-Output 'Native startup, library controls and shared-PC sign-in passed.'
 } finally {
     $until = [DateTime]::UtcNow.AddSeconds(15)
     while (-not $app.HasExited -and [DateTime]::UtcNow -lt $until) {

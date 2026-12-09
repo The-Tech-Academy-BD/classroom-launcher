@@ -81,7 +81,7 @@ fn check_packet(version: u64, ran: bool, passed: bool, message: &str) -> Value {
 pub(crate) fn check(action: &str, version: u64, files: &Files) -> Value {
     let test = action == "test";
     if !test {
-        if let Some(check) = next_structure(version,files) { return check; }
+        if let Some(check) = next_structure(version, files) { return check; }
     }
     let mut assets = files.clone();
     let entry = if test && files.contains_key("checks.html") {
@@ -118,12 +118,11 @@ pub(crate) fn check(action: &str, version: u64, files: &Files) -> Value {
     }
 }
 
-fn next_structure(version: u64, files: &Files) -> Option<Value> {
+pub(crate) fn next_structure(version: u64, files: &Files) -> Option<Value> {
     let mut candidates = files.iter().filter_map(|(path,source)| {
         if path.rsplit('/').next() != Some("package.json") { return None; }
         let definition = serde_json::from_str::<Value>(source).ok()?;
-        (definition.pointer("/dependencies/next").is_some_and(Value::is_string)
-            || definition.pointer("/devDependencies/next").is_some_and(Value::is_string))
+        crate::next_build::next_dependency(&definition)
             .then(|| path.trim_end_matches("package.json"))
     });
     let app = candidates.next()?;
@@ -136,8 +135,8 @@ fn next_structure(version: u64, files: &Files) -> Option<Value> {
     });
     let valid = (has("app/page") && has("app/layout")) || (has("src/app/page") && has("src/app/layout"))
         || has("pages/index") || has("src/pages/index");
-    Some(json!({"version":version,"passed":valid,"ran":true,"exit_code":if valid{0}else{1},"runner":"Next.js scaffold",
-        "output":if valid {"Next.js source layout is present. The production compiler did not run. Review the manifest and dependencies, then run the reviewed npm run build in the app folder."}
+    Some(json!({"version":version,"passed":false,"ran":false,"scaffold_valid":valid,"runner":"Next.js scaffold",
+        "output":if valid {"The Next.js source layout is ready. Use Build Next.js… in Classroom to review and run the production compiler locally. No compilation has run yet."}
             else {"Next.js source is incomplete. Provide an App Router homepage and root layout or a Pages Router index."}}))
 }
 

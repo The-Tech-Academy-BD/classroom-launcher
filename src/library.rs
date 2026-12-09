@@ -12,6 +12,7 @@ use std::{
 };
 
 const CATALOG: &str = "https://pilot.thetechacademy.net/ct183/classroom/library.json";
+const VERSIONED_CATALOG: &str = "https://pilot.thetechacademy.net/ct183/classroom/library-v3.json";
 const MAX_CATALOG: u64 = 32_768;
 #[cfg(windows)]
 const OPENCODE_VENDOR: &str = "Anomaly Innovations, Inc https://anoma.ly/";
@@ -112,6 +113,8 @@ pub struct Listing {
     pub title: String,
     pub description: String,
     pub publisher_url: String,
+    pub windows_version: Option<String>,
+    pub macos_version: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -128,6 +131,8 @@ struct WireApp {
     title: String,
     publisher_url: String,
     enabled: bool,
+    windows_version: Option<String>,
+    macos_version: Option<String>,
 }
 
 fn builtin(id: &str) -> Option<&'static BuiltIn> {
@@ -140,6 +145,8 @@ fn listing(app: &BuiltIn, title: &str) -> Listing {
         title: title.into(),
         description: app.description.into(),
         publisher_url: app.publisher_url.into(),
+        windows_version: None,
+        macos_version: None,
     }
 }
 
@@ -244,13 +251,13 @@ fn valid_title(title: &str) -> bool {
         })
 }
 
-fn parse_catalog(raw: &[u8]) -> Result<Vec<Listing>, String> {
+fn parse_catalog(raw: &[u8], version: u8) -> Result<Vec<Listing>, String> {
     if raw.len() as u64 > MAX_CATALOG {
         return Err("The school app catalogue exceeded its size limit.".into());
     }
     let doc: WireCatalog =
         serde_json::from_slice(raw).map_err(|_| "The school app catalogue is invalid.")?;
-    if doc.version != 2 || doc.apps.len() > BUILT_INS.len() + 40 {
+    if doc.version != version || doc.apps.len() > BUILT_INS.len() + 40 {
         return Err("The school app catalogue has an unsupported format.".into());
     }
     let mut seen = std::collections::HashSet::new();
@@ -259,7 +266,7 @@ fn parse_catalog(raw: &[u8]) -> Result<Vec<Listing>, String> {
         if !seen.insert(app.id.clone()) || !valid_title(&app.title) {
             return Err("The school app catalogue has an invalid entry.".into());
         }
-        let entry = if let Some(built_in) = builtin(&app.id) {
+        let mut entry = if let Some(built_in) = builtin(&app.id) {
             if !app.publisher_url.is_empty() {
                 return Err("The official publisher for a built-in app cannot change.".into());
             }
@@ -277,15 +284,25 @@ fn parse_catalog(raw: &[u8]) -> Result<Vec<Listing>, String> {
             Listing {
                 id: app.id,
                 title: app.title,
-                description: "School-approved app".into(),
+                description: "Teacher-assigned app".into(),
                 publisher_url: app.publisher_url,
+                windows_version: None,
+                macos_version: None,
             }
         };
+        if let Some(version) = &app.windows_version {
+            parse_version(version).ok_or("The school app catalogue has an invalid Windows version.")?;
+        }
+        if let Some(version) = &app.macos_version {
+            parse_version(version).ok_or("The school app catalogue has an invalid Mac version.")?;
+        }
+        entry.windows_version = app.windows_version;
+        entry.macos_version = app.macos_version;
         if app.enabled {
             result.push(entry);
         }
     }
-    if BUILT_INS.iter().any(|app| !seen.contains(app.id)) {
+    if version == 2 && BUILT_INS.iter().any(|app| !seen.contains(app.id)) {
         return Err("The school app catalogue is incomplete.".into());
     }
     Ok(result)
@@ -302,12 +319,22 @@ fn trusted_agent(timeout: Duration, maximum_redirects: u32) -> Result<ureq::Agen
 }
 
 pub fn entries() -> Result<Vec<Listing>, String> {
-    let response = trusted_agent(Duration::from_secs(9), 0)?
-        .get(CATALOG)
+    fetch_catalog(CATALOG, 2)
+}
+
+fn fetch_catalog(url: &str, version: u8) -> Result<Vec<Listing>, String> {
+    let request = trusted_agent(Duration::from_secs(9), 0)?
+        .get(url)
         .set("Accept", "application/json")
         .set("Cache-Control", "no-cache")
-        .call()
-        .map_err(|_| "The school app catalogue is temporarily unavailable.")?;
+        .call();
+    let response = match request {
+        Ok(response) => response,
+        // The original staff catalogue stays authoritative when the optional
+        // versioned public route has not been installed on this server.
+        Err(ureq::Error::Status(404, _)) if url == VERSIONED_CATALOG => return entries(),
+        Err(_) => return Err("The school app catalogue is temporarily unavailable.".into()),
+    };
     if response
         .header("Content-Type")
         .and_then(|value| value.split(';').next())
@@ -321,14 +348,93 @@ pub fn entries() -> Result<Vec<Listing>, String> {
         .take(MAX_CATALOG + 1)
         .read_to_end(&mut data)
         .map_err(|_| "The school app catalogue could not be read.")?;
-    parse_catalog(&data)
+    parse_catalog(&data, version)
 }
 
-pub fn refresh_listing(old: &Listing) -> Result<Listing, String> {
-    entries()?
-        .into_iter()
-        .find(|candidate| candidate == old)
-        .ok_or_else(|| "The school changed or removed this app. Refresh and choose again.".into())
+pub fn assigned_entries(device: &crate::identity::NativeDevice) -> Result<Vec<Listing>, String> {
+    if device.role() == crate::identity::Role::Staff {
+        return fetch_catalog(VERSIONED_CATALOG, 3);
+    }
+    let value = device.request("library", None, None).map_err(|error| error.message)?;
+    let bytes = serde_json::to_vec(&value).map_err(|_| "The school app catalogue could not be read.")?;
+    parse_catalog(&bytes, 3)
+}
+
+pub fn refresh_assigned_listing(device: &crate::identity::NativeDevice, old: &Listing) -> Result<Listing, String> {
+    assigned_entries(device)?.into_iter().find(|candidate| candidate == old)
+        .ok_or_else(|| "The teacher changed or removed this app. Refresh and choose again.".into())
+}
+
+pub fn preview_entries() -> Vec<Listing> {
+    let mut entries = placeholders();
+    entries.push(Listing {
+        id: "custom-0123456789abcdef0123456789abcdef".into(),
+        title: "Krita".into(),
+        description: "Digital painting and illustration".into(),
+        publisher_url: "https://krita.org/en/".into(),
+        windows_version: None,
+        macos_version: None,
+    });
+    entries
+}
+
+pub fn matches_search(app: &Listing, query: &str) -> bool {
+    let haystack = format!("{} {} {}", app.title, app.description, app.id).to_lowercase();
+    query.split_whitespace().all(|part| haystack.contains(&part.to_lowercase()))
+}
+
+// Only compare ordered numeric releases. A vendor-specific or prerelease version
+// is unknown and therefore never warrants an update prompt.
+fn parse_version(value: &str) -> Option<[u32; 4]> {
+    let value = value.strip_prefix('v').unwrap_or(value);
+    if value.len() > 39 { return None; }
+    let mut result = [0; 4];
+    for (index, part) in value.split('.').enumerate() {
+        if !(1..=9).contains(&part.len()) || !part.bytes().all(|b| b.is_ascii_digit()) { return None; }
+        *result.get_mut(index)? = part.parse().ok()?;
+    }
+    Some(result)
+}
+
+fn has_newer(installed: Option<&str>, published: Option<&str>) -> bool {
+    installed.and_then(parse_version).zip(published.and_then(parse_version))
+        .is_some_and(|(installed, published)| published > installed)
+}
+
+#[derive(Clone, Default)]
+pub struct AppStatus {
+    pub path: Option<PathBuf>,
+    pub installed_version: Option<String>,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+}
+
+pub fn app_status(app: &Listing) -> AppStatus {
+    status_for_path(app, discover(app))
+}
+
+pub fn status_for_path(app: &Listing, path: Option<PathBuf>) -> AppStatus {
+    let installed_version = path.as_deref().and_then(installed_version);
+    let latest_version = if cfg!(windows) { app.windows_version.clone() } else { app.macos_version.clone() };
+    let update_available = has_newer(installed_version.as_deref(), latest_version.as_deref());
+    AppStatus { path, installed_version, latest_version, update_available }
+}
+
+fn installed_version(path: &Path) -> Option<String> {
+    #[cfg(windows)]
+    let value = windows::version_fields(path).map(|(_, version)| version)
+        .or_else(|| windows::fixed_product_version(path))?;
+    #[cfg(target_os = "macos")]
+    let value = {
+        let output = Command::new("/usr/bin/plutil")
+            .args(["-extract", "CFBundleShortVersionString", "raw", "-o", "-", "--"])
+            .arg(path.join("Contents/Info.plist")).output().ok()?;
+        if !output.status.success() { return None; }
+        String::from_utf8(output.stdout).ok()?.trim().to_owned()
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let value = { let _ = path; String::new() };
+    parse_version(&value).map(|_| value)
 }
 
 fn name_matches(app: &Listing, path: &Path) -> bool {
@@ -578,6 +684,26 @@ mod windows {
         None
     }
 
+    pub fn fixed_product_version(path: &Path) -> Option<String> {
+        use std::os::windows::ffi::OsStrExt;
+        let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut handle = 0;
+        let size = unsafe { GetFileVersionInfoSizeW(path.as_ptr(), &mut handle) };
+        if !(52..=64 * 1024).contains(&size) { return None; }
+        let mut bytes = vec![0u32; (size as usize).div_ceil(4)];
+        let data = bytes.as_mut_ptr().cast();
+        if unsafe { GetFileVersionInfoW(path.as_ptr(), 0, size, data) } == 0 { return None; }
+        let key = [b'\\' as u16, 0];
+        let mut value: Handle = std::ptr::null_mut();
+        let mut length = 0;
+        if unsafe { VerQueryValueW(data, key.as_ptr(), &mut value, &mut length) } == 0
+            || value.is_null() || length < 52 { return None; }
+        let words = unsafe { std::slice::from_raw_parts(value.cast::<u32>(), 13) };
+        if words[0] != 0xFEEF04BD || words[4] == 0 && words[5] == 0 { return None; }
+        let (high, low) = (words[4], words[5]);
+        Some(format!("{}.{}.{}.{}", high >> 16, high & 0xffff, low >> 16, low & 0xffff))
+    }
+
     fn verified_publisher(state: Handle) -> Option<String> {
         unsafe {
             let provider = WTHelperProvDataFromStateData(state);
@@ -608,7 +734,7 @@ mod windows {
         }
     }
 
-    pub fn authenticode(path: &Path) -> bool {
+    pub fn authenticode(path: &Path, expected_publisher: &str) -> bool {
         use std::{
             mem::size_of,
             os::windows::ffi::OsStrExt,
@@ -644,7 +770,7 @@ mod windows {
         };
         let status = unsafe { WinVerifyTrust(-1isize as Handle, &action, &mut data) };
         let verified =
-            status == 0 && verified_publisher(data.state).as_deref() == Some(OPENCODE_VENDOR);
+            status == 0 && verified_publisher(data.state).as_deref().is_some_and(|publisher| publisher.eq_ignore_ascii_case(expected_publisher));
         data.state_action = 2;
         unsafe { WinVerifyTrust(-1isize as Handle, &action, &mut data) };
         verified
@@ -690,12 +816,11 @@ pub fn safe_executable(app: &Listing, path: &Path) -> Result<PathBuf, String> {
     if app.id == "opencode" {
         if pinned_file(path, OPENCODE_DESKTOP_SHAS).is_err() {
             let supported = windows::version_fields(path).is_some_and(|(product, version)| {
-                product == "OpenCode"
-                    && matches!(version.as_str(), "2.4.5" | "2.4.5.0" | "2.4.6" | "2.4.6.0")
+                product == "OpenCode" && !version.trim().is_empty()
             });
-            if !supported || !windows::authenticode(path) {
+            if !supported || !windows::authenticode(path, OPENCODE_VENDOR) {
                 return Err(
-                    "Choose a verified OpenCode Desktop 2.4.5 or 2.4.6 installation.".into(),
+                    "Choose a verified OpenCode Desktop installation.".into(),
                 );
             }
         }
@@ -832,10 +957,36 @@ pub fn discover(app: &Listing) -> Option<PathBuf> {
     }
 }
 
-pub fn open_program(app: &Listing, path: &Path) -> Result<(), String> {
-    if app.id == "opencode" {
-        return Err("Start OpenCode from your approved project.".into());
+#[cfg(any(windows, target_os = "macos", test))]
+fn direct_open_allowed(app: &Listing, installed: bool, verified_publisher: impl FnOnce() -> bool) -> bool {
+    app.id == "arduino" && installed && verified_publisher()
+}
+
+/// Only skip the second confirmation for a discovered app with its expected publisher.
+pub fn verified_direct_open(app: &Listing, path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let trusted_location = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"].iter()
+            .filter_map(env::var_os).any(|root| path.starts_with(Path::new(&root).join("Arduino IDE"))
+                || path.starts_with(Path::new(&root).join("Arduino")));
+        direct_open_allowed(app, trusted_location, || safe_executable(app, path).is_ok()
+            && windows::authenticode(path, "Arduino SA"))
     }
+    #[cfg(target_os = "macos")]
+    {
+        direct_open_allowed(app, path.parent() == Some(Path::new("/Applications")), ||
+            safe_executable(app, path).is_ok() && Command::new("/usr/bin/codesign")
+                .args(["--verify", "--strict", r#"-R=identifier "cc.arduino.IDE2" and anchor apple generic and certificate leaf[subject.OU] = "7KT7ZWMCJT""#])
+                .arg(path).output().is_ok_and(|result| result.status.success()))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (app, path);
+        false
+    }
+}
+
+pub fn open_program(app: &Listing, path: &Path) -> Result<(), String> {
     let value = safe_executable(app, path)?;
     #[cfg(windows)]
     let result = Command::new(&value)
@@ -851,6 +1002,22 @@ pub fn open_program(app: &Listing, path: &Path) -> Result<(), String> {
     result
         .map(|_| ())
         .map_err(|_| "The installed application could not be started.".into())
+}
+
+#[cfg(windows)]
+pub fn check_coding_editor(path: &Path) -> Result<(), String> {
+    if pinned_file(path, OPENCODE_DESKTOP_SHAS).is_ok()
+        || installed_version(path).as_deref().and_then(parse_version)
+            .is_some_and(|version| matches!(version, [2, 4, 5, 0] | [2, 4, 6, 0])) {
+        Ok(())
+    } else {
+        Err("The coding workspace supports OpenCode Desktop 2.4.5 or 2.4.6. Open starts other verified installed versions without the coding workspace.".into())
+    }
+}
+
+pub fn update_publisher(app: &Listing) -> &str {
+    if app.id == "opencode" { "https://github.com/anomalyco/opencode/releases/latest" }
+    else { &app.publisher_url }
 }
 
 pub fn can_winget(app: &Listing) -> bool {
@@ -939,7 +1106,7 @@ pub fn verified_opencode_installer() -> Result<bool, String> {
             "[ZoneTransfer]\r\nZoneId=3\r\n",
         )
         .map_err(|_| "Windows did not preserve the installer’s internet provenance.")?;
-        if !windows::authenticode(&target) {
+        if !windows::authenticode(&target, OPENCODE_VENDOR) {
             return Err("Windows did not validate the official installer signature.".into());
         }
         Command::new(&target)
@@ -974,10 +1141,21 @@ mod tests {
     }
 
     #[test]
+    fn direct_open_requires_expected_publisher_in_known_install_location() {
+        let mut app = parse_catalog(sample().to_string().as_bytes(), 2).unwrap().into_iter()
+            .find(|app| app.id == "arduino").unwrap();
+        assert!(direct_open_allowed(&app, true, || true));
+        assert!(!direct_open_allowed(&app, true, || false));
+        assert!(!direct_open_allowed(&app, false, || panic!("Verify only a known installed app")));
+        app.id = "custom-app".into();
+        assert!(!direct_open_allowed(&app, true, || panic!("Custom apps require confirmation")));
+    }
+
+    #[test]
     fn accepts_six_approved_titles_and_hides_disabled_entry() {
         let mut doc = sample();
         doc["apps"][2]["enabled"] = false.into();
-        let rows = parse_catalog(doc.to_string().as_bytes()).unwrap();
+        let rows = parse_catalog(doc.to_string().as_bytes(), 2).unwrap();
         assert_eq!(rows.len(), 5);
         assert!(rows.iter().all(|app| app.id != "blender"));
     }
@@ -986,13 +1164,84 @@ mod tests {
     fn remote_metadata_cannot_choose_program_arguments_or_override_publishers() {
         let mut doc = sample();
         doc["apps"][0]["publisher_url"] = "https://untrusted.net/".into();
-        assert!(parse_catalog(doc.to_string().as_bytes()).is_err());
+        assert!(parse_catalog(doc.to_string().as_bytes(), 2).is_err());
         let mut doc = sample();
         doc["apps"][0]["args"] = json!(["/launch"]);
-        assert!(parse_catalog(doc.to_string().as_bytes()).is_err());
+        assert!(parse_catalog(doc.to_string().as_bytes(), 2).is_err());
         let mut doc = sample();
         doc["apps"][1]["id"] = "opencode".into();
-        assert!(parse_catalog(doc.to_string().as_bytes()).is_err());
+        assert!(parse_catalog(doc.to_string().as_bytes(), 2).is_err());
+    }
+
+    #[test]
+    fn authenticated_student_catalogue_preserves_assignment_and_local_only_actions() {
+        use crate::identity::{fixture_portal, Role};
+        let mut doc = sample();
+        doc["version"] = 3.into();
+        doc["apps"][0]["windows_version"] = "2.4.10".into();
+        doc["apps"][0]["macos_version"] = "2.4.8".into();
+        doc["apps"].as_array_mut().unwrap().push(json!({
+            "id": "custom-0123456789abcdef0123456789abcdef", "title":"Krita",
+            "publisher_url":"https://krita.org/en/", "enabled":true
+        }));
+        let first = fixture_portal(Role::Student, move |operation, data| {
+            assert_eq!(operation, "library");
+            assert!(data.is_none());
+            Ok(doc.clone())
+        });
+        let all = assigned_entries(&first).unwrap();
+        assert_eq!(all.len(), 7);
+        assert_eq!(all[0].windows_version.as_deref(), Some("2.4.10"));
+        assert_eq!(all[0].macos_version.as_deref(), Some("2.4.8"));
+        assert_eq!(all.iter().filter(|entry| matches_search(entry, "KRITA")).count(), 1);
+        assert!(refresh_assigned_listing(&first, &all[6]).is_ok());
+        let other = fixture_portal(Role::Student, |_, _| Ok(json!({"version":3,"apps":[]})));
+        assert!(assigned_entries(&other).unwrap().is_empty());
+        assert!(refresh_assigned_listing(&other, &all[6]).is_err());
+        assert!(!can_winget(&all[6]));
+        assert_eq!(all[6].publisher_url, "https://krita.org/en/");
+    }
+
+    #[test]
+    fn newer_versions_require_two_comparable_known_release_versions() {
+        assert!(has_newer(Some("2.4.9.0"), Some("v2.4.10")));
+        assert!(has_newer(Some("4.2"), Some("4.2.1")));
+        assert!(has_newer(Some("4.2.1"), Some("5")));
+        assert!(!has_newer(Some("4.2.0.0"), Some("4.2")));
+        assert!(!has_newer(Some("4.3"), Some("4.2.1")));
+        assert!(!has_newer(None, Some("4.3")));
+        assert!(!has_newer(Some("4.2"), None));
+        assert!(!has_newer(Some("4.2-nightly"), Some("4.3")));
+        assert!(!has_newer(Some("4.2"), Some("4.3-beta")));
+    }
+
+    #[test]
+    fn versioned_catalogue_rejects_paths_commands_and_unparseable_versions() {
+        for (key, value) in [("path", "C:/arbitrary.exe"), ("windows_version", "1.0;run"), ("macos_version", "update-latest")] {
+            let mut doc = sample();
+            doc["version"] = 3.into();
+            doc["apps"][0][key] = value.into();
+            assert!(parse_catalog(doc.to_string().as_bytes(), 3).is_err());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn actual_macos_bundle_metadata_controls_update_without_launch() {
+        let folder = tempfile::tempdir().unwrap();
+        let app_path = folder.path().join("Blender.app");
+        std::fs::create_dir_all(app_path.join("Contents")).unwrap();
+        std::fs::write(app_path.join("Contents/Info.plist"), r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>4.2.9</string></dict></plist>"#).unwrap();
+        let mut blender = listing(builtin("blender").unwrap(), "Blender");
+        blender.macos_version = Some("4.2.10".into());
+        let state = status_for_path(&blender, Some(app_path.clone()));
+        assert_eq!(state.installed_version.as_deref(), Some("4.2.9"));
+        assert!(state.update_available);
+        std::fs::write(app_path.join("Contents/Info.plist"), b"invalid plist").unwrap();
+        let state = status_for_path(&blender, Some(app_path.clone()));
+        assert_eq!(state.path, Some(app_path));
+        assert!(!state.update_available);
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     path::PathBuf,
-    sync::Mutex,
+    sync::{atomic::{AtomicBool, Ordering}, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -48,6 +48,7 @@ pub struct NativeDevice {
     seat: String,
     remember: bool,
     authorization: Mutex<Option<Authorization>>,
+    signed_out: AtomicBool,
     #[cfg(test)]
     requests: Option<Box<dyn Fn(&str, Option<Value>) -> Result<Value, ApiError> + Send + Sync>>,
 }
@@ -56,6 +57,7 @@ impl NativeDevice {
     pub fn role(&self) -> Role { self.role }
     pub fn seat(&self) -> &str { &self.seat }
     pub fn remembered(&self) -> bool { self.remember }
+    pub(crate) fn active(&self) -> bool { !self.signed_out.load(Ordering::Acquire) }
 
     pub(crate) fn request(
         &self,
@@ -63,10 +65,12 @@ impl NativeDevice {
         data: Option<Value>,
         idempotency: Option<&str>,
     ) -> Result<Value, ApiError> {
+        if !self.active() { return Err(ApiError::local("Sign in again.")); }
         #[cfg(test)]
         if let Some(requests) = &self.requests { return requests(operation,data); }
         let token = {
             let mut active = self.authorization.lock().map_err(|_| ApiError::local("Sign in again."))?;
+            if !self.active() { return Err(ApiError::local("Sign in again.")); }
             let auth = active.as_mut().ok_or_else(|| ApiError::local("Sign in again."))?;
             let _reservation = if self.remember { Some(reservation()?) } else { None };
             let refresh = if self.remember {
@@ -82,15 +86,16 @@ impl NativeDevice {
                 })?;
                 *auth = updated.auth;
             }
+            if !self.active() { return Err(ApiError::local("Sign in again.")); }
             auth.api.clone()
         };
 
-        if !matches!(operation, "projects" | "inference" | "action" | "usage") {
+        if !matches!(operation, "projects" | "inference" | "action" | "usage" | "library") {
             return Err(ApiError::local("This Classroom request is unsupported."));
         }
         portal(
             &format!("{}project-api/{operation}", self.role.prefix()),
-            data, Some(&token), idempotency, 1_048_576,
+            data, Some(&token), idempotency, if operation == "library" { 32_768 } else { 1_048_576 },
         )
     }
 }
@@ -412,7 +417,7 @@ fn remember_or_revoke(role: Role, refresh: &str) -> Result<(), ApiError> {
 }
 
 fn device_from(role: Role, packet: Packet, remember: bool) -> NativeDevice {
-    NativeDevice { role, seat: packet.seat, remember, authorization: Mutex::new(Some(packet.auth)),
+    NativeDevice { role, seat: packet.seat, remember, authorization: Mutex::new(Some(packet.auth)), signed_out: AtomicBool::new(false),
                    #[cfg(test)] requests: None }
 }
 
@@ -486,8 +491,11 @@ pub fn restore() -> Result<Option<NativeDevice>, String> {
     result.map_err(|error: ApiError| error.message)
 }
 
-pub fn sign_out(identity: &mut NativeDevice) -> Result<(), String> {
+pub fn sign_out(identity: &NativeDevice) -> Result<(), String> {
+    identity.signed_out.store(true, Ordering::Release);
     let mut active = identity.authorization.lock().map_err(|_| "Sign in again.".to_owned())?;
+    #[cfg(test)]
+    if identity.requests.is_some() { *active = None; return Ok(()); }
     if let Some(auth) = active.as_ref() {
         let _reservation = if identity.remember { Some(reservation().map_err(|error| error.message)?) } else { None };
         // Revoke this device, without deleting an approval which another

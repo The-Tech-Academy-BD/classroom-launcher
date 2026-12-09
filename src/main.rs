@@ -6,6 +6,7 @@ mod coding;
 mod device;
 mod identity;
 mod library;
+mod next_build;
 #[cfg(target_os = "macos")]
 mod mac_ui;
 #[cfg(target_os = "macos")]
@@ -14,7 +15,7 @@ mod mac_keychain;
 mod windows_ui;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const CHANGELOG: &str = "Preview 0.1.1 adds repeatable release builds for Windows x64, Windows ARM64, and universal macOS. The classroom library, enrolled Google sign-in, coding workspaces and explicit private staging remain available under your existing permissions.";
+pub const CHANGELOG: &str = "Search the classroom library and select an app for details. Open an installed app or choose Update when a newer version is available.";
 
 fn main() {
     #[cfg(target_os = "windows")]

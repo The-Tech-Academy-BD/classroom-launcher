@@ -17,6 +17,8 @@ use crate::{
     identity::{exclusive_file, private_dir, random, storage_root, NativeDevice, Role},
 };
 
+pub use crate::next_build::{plan_next_build, run_next_build};
+
 const ACTIONS: &[&str] = &["list", "read", "search", "write", "replace", "build", "test", "diff"];
 const MODEL: &str = "staff-local";
 const MAX_REQUEST: u64 = 524_288;
@@ -141,6 +143,41 @@ fn python_identity(parts: &[&str], hosted: Option<bool>) -> String {
     hex(Sha256::digest(format!("[{}]", encoded.join(", "))))
 }
 
+fn conversation_title(body: &Value) -> String {
+    let title = body["messages"].as_array().and_then(|messages| {
+        messages.iter().filter(|message| message["role"] == "user")
+            .find_map(|message| content(&message["content"]))
+    }).unwrap_or_default();
+    // Stock OpenCode wraps the first message in a local title prompt.
+    let title = title.strip_prefix("Here is the first message of the conversation:")
+        .map(|value| {
+            let trimmed = value.trim();
+            trimmed.strip_prefix("<message>").and_then(|inner| {
+                inner.strip_suffix("</message>\n\nReply with only the title.")
+                    .or_else(|| inner.strip_suffix("</message>"))
+            }).unwrap_or(trimmed)
+        }).unwrap_or(&title);
+    let cleaned = title.trim_start_matches(|ch: char| ch.is_whitespace() || ch.is_control())
+        .lines().next().unwrap_or_default().chars().filter(|ch| !ch.is_control()).collect::<String>();
+    let title = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.is_empty() { return "Project conversation".into(); }
+    let mut chars = title.chars();
+    let mut short = chars.by_ref().take(64).collect::<String>();
+    if chars.next().is_some() {
+        if let Some(boundary) = short.rfind(' ').filter(|position| *position > 35) { short.truncate(boundary); }
+        short.push('…');
+    }
+    short
+}
+
+fn model_label(model: &str) -> String {
+    match model {
+        MODEL => "TTA Project · Private Local".into(),
+        "Auto" => "TTA Project Auto".into(),
+        other => format!("TTA Project {other}"),
+    }
+}
+
 fn profile(tools: &BTreeSet<String>, model: &str) -> Value {
     let mut permissions = json!({"*":"deny"});
     for action in tools { permissions[format!("tta_{action}")] = json!("allow"); }
@@ -152,7 +189,7 @@ fn profile(tools: &BTreeSet<String>, model: &str) -> Value {
             "npm":"@ai-sdk/openai-compatible","name":"TTA Project",
             "options":{"baseURL":"{env:TTA_BUILD_LOOPBACK}/v1","apiKey":"{env:TTA_BUILD_LOCAL_KEY}"},
             "models": {
-                (model): {"name":format!("TTA Project {model}"),"tool_call":true,"attachment":false,"limit":{"context":65536,"output":2048}},
+                (model): {"name":model_label(model),"tool_call":true,"attachment":false,"limit":{"context":65536,"output":2048}},
                 "Auxiliary": {"name":"Project title","tool_call":false,"attachment":false,"limit":{"context":65536,"output":256}}
             }
         }},
@@ -162,7 +199,7 @@ fn profile(tools: &BTreeSet<String>, model: &str) -> Value {
         }},
         "default_agent":"build", "permission":permissions, "compaction":{"auto":false},
         "share":"disabled","autoupdate":false,
-        "agent":{"title":{"disable":true},"plan":{"disable":true},
+        "agent":{"title":{"model":"tta-build/Auxiliary","permission":{"*":"deny"}},"plan":{"disable":true},
                  "build":{"prompt":"Use TTA project tools and current requested scope.", "permission":permissions}},
         "instructions": [],
     })
@@ -257,15 +294,10 @@ fn executable_path(path: &Path, checkout: Option<&Path>) -> Result<PathBuf, Stri
 
 pub fn launch_project(
     device: &NativeDevice, project: impl std::borrow::Borrow<Project>,
-    folder: impl AsRef<Path>, executable: impl AsRef<Path>,
+    folder: impl AsRef<Path>, executable: impl AsRef<Path>, model: Option<&str>,
+    started: impl FnOnce(),
 ) -> Result<(), String> {
-    launch_project_with_model(device, project, folder, executable, MODEL)
-}
-
-pub fn launch_project_with_model(
-    device: &NativeDevice, project: impl std::borrow::Borrow<Project>,
-    folder: impl AsRef<Path>, executable: impl AsRef<Path>, model: &str,
-) -> Result<(), String> {
+    let model = model.unwrap_or(MODEL);
     let id = &project.borrow().id;
     let response = device.request("projects", None, None).map_err(|error| error.message)?;
     let project = catalog(response.clone())?.into_iter().find(|project| &project.id == id)
@@ -322,7 +354,9 @@ pub fn launch_project_with_model(
     child_environment(&mut command, &root, &config_path, &format!("http://{address}"), &secret);
     command.arg(format!("--user-data-dir={}", root.join("desktop").display()))
         .current_dir(root.join("workspace")).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    if !device.active() { return Err("The Classroom account has signed out.".into()); }
     let mut child = command.spawn().map_err(|_| "OpenCode Desktop could not start.")?;
+    started();
     let done = AtomicBool::new(false);
     let exited = thread::scope(|scope| {
         scope.spawn(|| {
@@ -338,6 +372,14 @@ pub fn launch_project_with_model(
     }).map_err(|_| "Could not confirm the OpenCode Desktop exit.")?;
     if !exited.success() { return Err(format!("OpenCode Desktop exited with status {exited}.")); }
     Ok(())
+}
+
+pub fn authorize_local_build(device: &NativeDevice, id: &str, folder: &Path) -> Result<fs::File, String> {
+    let grant = current_project(device, id)?;
+    if !["read", "build"].into_iter().all(|action| grant.permissions.contains(action)) {
+        return Err("This account does not have approval to build this project.".into());
+    }
+    Checkout::open(folder, device, id)?.lock()
 }
 
 /// Uploading source is never a model tool. The UI must show this plan and
@@ -465,7 +507,16 @@ fn scaffold_step(checkout: &Checkout, folder: &str, history: &[Value]) -> Result
         .count();
     if prior == 0 {
         if folder.is_empty() && !files.is_empty() { return Ok(None); }
-        if !folder.is_empty() { checkout.new_app_subdirectory(folder)?; }
+        if !folder.is_empty() {
+            let prefix = format!("{folder}/");
+            let candidate = files.iter().filter_map(|(name, content)| {
+                name.strip_prefix(&prefix).map(|name| (name.to_owned(), content.clone()))
+            }).collect();
+            if crate::browser_check::next_structure(0, &candidate).is_some_and(|result| result["scaffold_valid"] == true) {
+                return Ok(None);
+            }
+            checkout.new_app_subdirectory(folder)?;
+        }
     } else if prior >= starter.len() {
         return Ok(None);
     } else if !starter.iter().take(prior).all(|(name,value)| files.get(name) == Some(value)) {
@@ -483,7 +534,7 @@ impl Bridge<'_> {
     fn serve(&self, mut request: Request) {
         let hosts: Vec<_> = request.headers().iter().filter(|item| item.field.equiv("Host")).collect();
         let tokens: Vec<_> = request.headers().iter().filter(|item| item.field.equiv("Authorization")).collect();
-        if hosts.len() != 1 || hosts[0].value.as_str() != self.host || tokens.len() != 1
+        if !self.identity.active() || hosts.len() != 1 || hosts[0].value.as_str() != self.host || tokens.len() != 1
             || !token_equal(tokens[0].value.as_str(), &self.authorization)
             || request.headers().iter().any(|h| h.field.equiv("Origin") || h.field.equiv("Cookie")) {
             let _ = request.respond(Response::empty(StatusCode(401)));
@@ -553,10 +604,12 @@ impl Bridge<'_> {
     }
 
     fn tool(&self, action: &str, parameters: Value) -> Result<Value, String> {
+        if !self.identity.active() { return Err("The Classroom account has signed out.".into()); }
         if !self.tools.contains(action) { return Err("This project has not approved that tool.".into()); }
         let checkout = self.checkout.lock().map_err(|_| "The local checkout is busy.")?;
         let _lock = checkout.lock()?;
         let mut files = checkout.snapshot()?;
+        if !self.identity.active() { return Err("The Classroom account has signed out.".into()); }
         let revision = Checkout::revision(&files);
         let path = parameters["path"].as_str().filter(|name| source_path(name, false));
         match action {
@@ -617,7 +670,11 @@ impl Bridge<'_> {
 
     fn complete(&self, body: &Value) -> (Value, &'static str) {
         let stop = |message: &str| (json!({"content":message}), "stop");
-        if body["model"] == "Auxiliary" { return stop("Project conversation"); }
+        if !self.identity.active() { return stop("The Classroom account has signed out."); }
+        if body["model"] == "Auxiliary" {
+            let title = conversation_title(body);
+            return stop(&title);
+        }
         if body["model"] != self.model() { return stop("Choose the approved private project model."); }
         let Some(messages) = body["messages"].as_array().filter(|items| items.len() <= 150) else {
             return stop("The local session cannot fit this message history.");
@@ -626,18 +683,34 @@ impl Bridge<'_> {
             if message["role"] != "user" { return None; }
             content(&message["content"]).map(|value| (index, value))
         }) else { return stop("Enter a project request."); };
-        let mut resumed = false;
-        if goal.trim().trim_end_matches(['.','!']).eq_ignore_ascii_case("continue")
-            && at > 0 && content(&messages[at-1]["content"]).is_some_and(|message| message.contains(RATE_RESUME))
-        {
-            if let Some(prior) = messages[..at-1].iter().rev().find_map(|entry| {
-                (entry["role"] == "user").then(||content(&entry["content"])).flatten()
-            }) {
-                goal = prior;
-                resumed = true;
-            }
+        let continue_only = |prompt: &str| prompt.trim().trim_end_matches(['.','!','?']).eq_ignore_ascii_case("continue");
+        let mentions_prior = |prompt: &str| {
+            let lower = prompt.to_ascii_lowercase();
+            ["continue with the prior request", "continue the prior request", "continue the previous request"]
+                .iter().any(|phrase| lower.contains(phrase))
+        };
+        let mut prior_requests = messages[..at].iter().rev().filter(|entry| entry["role"] == "user")
+            .filter_map(|entry| content(&entry["content"]))
+            .filter(|request| !continue_only(request));
+        let last_request = prior_requests.next();
+        let retryable_failure = at > 0
+            && content(&messages[at - 1]["content"]).is_some_and(|message| message.contains(RATE_RESUME));
+        let last_next = last_request.as_deref().and_then(|request| next_folder(request).ok().flatten());
+        let resumes_prior = continue_only(&goal)
+            && (retryable_failure || last_next.is_some() || last_request.as_deref().is_some_and(mentions_prior));
+        let resumed = resumes_prior && last_request.is_some();
+        let references_prior = mentions_prior(&goal);
+        let earlier_next = if references_prior || resumed && last_request.as_deref().is_some_and(mentions_prior) {
+            last_request.iter().cloned().chain(prior_requests)
+                .find_map(|request| next_folder(&request).ok().flatten().map(|folder| (request, folder)))
+        } else { None };
+        if resumed {
+            goal = last_request.expect("a resumed turn has a preceding request");
         }
-        let next = match next_folder(&goal) { Ok(value) => value, Err(error) => return stop(&error) };
+        let next = match next_folder(&goal) {
+            Ok(value) => value.or_else(|| earlier_next.as_ref().map(|(_, folder)| folder.clone())),
+            Err(error) => return stop(&error),
+        };
         let scope = next.as_deref().filter(|name| !name.is_empty()).map(|name|format!("{name}/"));
         let text_goal = goal.trim().trim_end_matches(['.','?','!']).to_ascii_lowercase();
         let supplied = body["tools"].as_array().map(|tools| {
@@ -655,10 +728,16 @@ impl Bridge<'_> {
                 Err(error) => stop(&error),
             };
         }
+        if ["build the next.js app", "build the nextjs app", "run the next.js production build"].contains(&text_goal.as_str()) {
+            return match self.tool("build", json!({"language":"node"})) {
+                Ok(result) => stop(result["output"].as_str().unwrap_or("See the local build result.")),
+                Err(error) => stop(&error),
+            };
+        }
         if messages[at + 1..].iter().filter(|message| message["role"] == "tool").count() >= 8 {
             return stop("This coding turn reached its step limit. Saved local edits remain on disk.");
         }
-        if let Some(folder) = next.as_deref().filter(|_| !resumed && self.tools.contains("write") && supplied.contains("tta_write")) {
+        if let Some(folder) = next.as_deref().filter(|_| !resumed && !references_prior && self.tools.contains("write") && supplied.contains("tta_write")) {
             let result = self.checkout.lock().map_err(|_| "The selected local folder is busy.".to_owned())
                 .and_then(|checkout| scaffold_step(&checkout,folder,&messages[at+1..]));
             match result {
@@ -673,7 +752,10 @@ impl Bridge<'_> {
         if next.is_some() {
             core.push_str("A Next.js starter is saved. Edit the requested App Router page and assets first. Node checks may inspect its scaffold. Report production compilation separately.\n");
         }
-        let goal_line = format!("Latest user goal: {}\n", json!(goal));
+        let goal_line = match &earlier_next {
+            Some((prior, _)) if prior != &goal => format!("Earlier Next.js task: {}\nLatest user goal: {}\n", json!(prior), json!(goal)),
+            _ => format!("Latest user goal: {}\n", json!(goal)),
+        };
         let cap = if self.route.is_some() { 3900 } else { 1850 };
         if core.len() + goal_line.len() > cap - 200 { return stop("Shorten the current request for the selected model."); }
         let mut history = Vec::new();
@@ -706,7 +788,11 @@ impl Bridge<'_> {
         }
         history.reverse();
         let prompt = core + &history.concat() + &goal_line;
-        let digest = hex(Sha256::digest(json!([self.project.id, self.identity.role().name(), self.model(), prompt, &messages[at..]]).to_string()));
+        // OpenCode can send identical explicit Continue text after separate failures.
+        // Hash the preceding local turn as well so it cannot replay the previous attempt.
+        let prior_turn = if resumed || references_prior || next.is_some() { &messages[..at] } else { &[] };
+        let digest = hex(Sha256::digest(json!([self.project.id, self.identity.role().name(), self.model(),
+            prompt, &messages[at..], prior_turn]).to_string()));
         let submission = format!("project-build-{digest}");
         let cached = self.seen.lock().ok().and_then(|seen| seen.get(&submission).cloned());
         let packet = if let Some(packet) = cached { packet } else {
@@ -722,14 +808,19 @@ impl Bridge<'_> {
             let request = self.identity.request("inference", Some(payload), Some(&submission));
             let succeeded = match request {
                 Ok(value) => value,
-                Err(error) => json!({"local_error":error.message,"retry_after":error.retry_after}),
+                Err(error) => json!({"local_error":error.message,"retry_after":error.retry_after,"http_status":error.status}),
             };
             if let Ok(mut seen) = self.seen.lock() { seen.insert(submission, succeeded.clone()); }
             succeeded
         };
+        if !self.identity.active() { return stop("The Classroom account has signed out."); }
         if let Some(error) = packet["local_error"].as_str() {
-            let wait = packet["retry_after"].as_u64().map(|seconds| format!(" Wait {seconds} seconds.")).unwrap_or_default();
-            return stop(&format!("{error}{wait} Completed local edits remain on disk. No automatic retry was made. {RATE_RESUME}"));
+            let advice = match (packet["http_status"].as_u64(), packet["retry_after"].as_u64()) {
+                (_, Some(seconds)) => format!(" Wait {seconds} seconds. {RATE_RESUME}"),
+                (Some(429 | 500..=599) | None, None) => format!(" {RATE_RESUME}"),
+                _ => String::new(),
+            };
+            return stop(&format!("{error} Completed local edits remain on disk. No automatic retry was made.{advice}"));
         }
         let actual = (packet["provider"].as_str().unwrap_or("").to_owned(), packet["model"].as_str().unwrap_or("").to_owned());
         let cost = packet["cost_upper_usd"].as_str().and_then(|s| s.parse::<f64>().ok());
@@ -763,7 +854,7 @@ impl Bridge<'_> {
         let mut args = result["args"].clone();
         if next.is_some() && matches!(action,"build"|"test") { args["language"] = json!("node"); }
         if duplicate_action(&messages[at + 1..], action, &args) {
-            return stop("The same tool already ran at this point in the conversation. See its prior result. Saved edits remain on disk.");
+            return stop("Skipped a repeated local tool action for the same project state. See its prior result. Saved edits remain on disk.");
         }
         tool_call(action, &args)
     }
@@ -800,7 +891,7 @@ fn describe(action: &str) -> Value {
         "write" => ("Create or edit a local source file using the latest revision.", json!({"path":{"type":"string"},"version":{"type":"integer"},"content":{"type":"string"}}), json!(["path","version","content"])),
         "replace" => ("Replace a single exact snippet of local source.", json!({"path":{"type":"string"},"version":{"type":"integer"},"before":{"type":"string"},"after":{"type":"string"}}), json!(["path","version","before","after"])),
         "diff" => ("List changed files against the staging baseline.", json!({}), json!([])),
-        "build" => ("Load a static index.html in the isolated local browser. This is not a framework compiler.", json!({"language":{"type":"string"}}), json!(["language"])),
+        "build" => ("Load a static index.html in the isolated local browser, or inspect a Next.js scaffold. Use the Classroom Build Next.js action for real compilation.", json!({"language":{"type":"string"}}), json!(["language"])),
         "test" => ("Run checks.html or project.test.js in the isolated local browser.", json!({"language":{"type":"string"}}), json!(["language"])),
         _ => unreachable!("only reviewed actions have MCP descriptors"),
     };
@@ -811,6 +902,98 @@ fn describe(action: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn title_is_local_bounded_and_stays_with_the_first_message() {
+        let body = json!({"messages":[
+            {"role":"system","content":"Create a title."},
+            {"role":"user","content":[{"type":"text","text":"   Make a classroom Arduino tracker.\nSecond line"}]},
+            {"role":"user","content":"Change the title"}]});
+        assert_eq!(conversation_title(&body), "Make a classroom Arduino tracker.");
+        let wrapped = json!({"messages":[{"role":"user","content":
+            "Here is the first message of the conversation:\n\n<message>\nCreate a project.\n</message>\n\nReply with only the title."}]});
+        assert_eq!(conversation_title(&wrapped), "Create a project.");
+        let long = json!({"messages":[{"role":"user","content":"🔧".repeat(200)}]});
+        assert_eq!(conversation_title(&long).chars().count(), 65);
+        let config = profile(&BTreeSet::new(), MODEL);
+        assert_eq!(config["model"], "tta-build/staff-local");
+        assert_eq!(config["provider"]["tta-build"]["models"][MODEL]["name"], "TTA Project · Private Local");
+        assert_eq!(config["agent"]["title"]["permission"]["*"], "deny");
+    }
+
+    #[test]
+    fn signed_out_editor_cannot_run_tools_or_touch_the_replacement_account() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path().canonicalize().unwrap();
+        let device = crate::identity::fixture_portal(Role::Student, |_, _| {
+            panic!("A signed-out device must not contact the portal")
+        });
+        let replacement = crate::identity::fixture_portal(Role::Staff, |_, _| Ok(json!({})));
+        let tools = ["read","write"].into_iter().map(str::to_owned).collect();
+        let project = Project { id:"fixture-app".into(), permissions: BTreeSet::new() };
+        let checkout = Checkout::open(&folder, &device, &project.id).unwrap();
+        let bridge = Bridge { project:&project, identity:&device, checkout:Mutex::new(checkout), tools:&tools,
+            authorization:"Bearer fixture".into(), host:"127.0.0.1:1".into(), route:None,
+            seen:Mutex::new(std::collections::BTreeMap::new()), fixture:None };
+        crate::identity::sign_out(&device).unwrap();
+        let (reply,_) = bridge.complete(&json!({"model":MODEL,"messages":[{"role":"user","content":"Edit the project."}]}));
+        assert!(reply["content"].as_str().unwrap().contains("signed out"));
+        assert!(bridge.tool("write", json!({"path":"unexpected.js","content":"blocked"})).unwrap_err().contains("signed out"));
+        assert!(!folder.join("unexpected.js").exists());
+        assert!(matches!(Checkout::open(&folder, &replacement, &project.id),
+            Err(error) if error.contains("another approved project or seat")));
+        assert!(replacement.active());
+    }
+
+    #[test]
+    fn sign_out_while_inference_is_running_discards_the_old_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().canonicalize().unwrap();
+        let device = crate::identity::fixture_portal(Role::Staff, |_, _| {
+            panic!("This cancellation fixture never contacts the portal")
+        });
+        let tools = ["write"].into_iter().map(str::to_owned).collect();
+        let project = Project { id:"fixture-app".into(), permissions: BTreeSet::new() };
+        let checkout = Checkout::open(&folder,&device,&project.id).unwrap();
+        let entered = std::sync::Barrier::new(2);
+        let ready = std::sync::Barrier::new(2);
+        let fixture = |_: &str| {
+            entered.wait();
+            ready.wait();
+            json!({"content":r#"{"text":"old account reply"}"#,"provider":"tta-local",
+                   "model":MODEL,"cost_upper_usd":"0"})
+        };
+        let bridge = Bridge { project:&project, identity:&device, checkout:Mutex::new(checkout), tools:&tools,
+            authorization:"Bearer fixture".into(), host:"127.0.0.1:1".into(), route:None,
+            seen:Mutex::new(std::collections::BTreeMap::new()), fixture:Some(&fixture) };
+        thread::scope(|scope| {
+            let operation = scope.spawn(|| bridge.complete(&json!({
+                "model":MODEL, "messages":[{"role":"user","content":"Create a fixture app"}],
+            })));
+            entered.wait();
+            crate::identity::sign_out(&device).unwrap();
+            ready.wait();
+            let (result, _) = operation.join().unwrap();
+            assert_eq!(result["content"], "The Classroom account has signed out.");
+        });
+    }
+
+    #[test]
+    fn explicit_local_build_checks_current_grants_and_checkout_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().canonicalize().unwrap();
+        let account = |role, permissions| crate::identity::fixture_portal(role, move |operation, _| {
+            assert_eq!(operation, "projects");
+            Ok(json!({"projects":[{"id":"fixture-app","environments":{"staging":permissions}}]}))
+        });
+        let staff = account(Role::Staff, json!(["read","build"]));
+        let student = account(Role::Student, json!(["read","build"]));
+        let denied = account(Role::Staff, json!(["read"]));
+        assert!(authorize_local_build(&denied, "fixture-app", &folder).is_err());
+        drop(authorize_local_build(&staff, "fixture-app", &folder).unwrap());
+        assert!(authorize_local_build(&student, "fixture-app", &folder).is_err());
+        assert!(authorize_local_build(&student, "unknown", &folder).is_err());
+    }
+
     #[test]
     fn v2_profile_uses_the_existing_python_separators() {
         let same = python_identity(&["staff","test","project","staging"],Some(false));
@@ -866,13 +1049,20 @@ mod tests {
                     let version = Checkout::revision(&observed);
                     let body = match next_count.fetch_add(1,Ordering::SeqCst) {
                         0 => json!({"tool":"build","args":{"language":"python"}}),
-                        1 => return json!({"local_error":"Private Qwen permits four inference steps in a rolling five-minute window.","retry_after":23}),
+                        1 => return json!({"local_error":"Private Qwen reached a local usage limit.","retry_after":23,"http_status":429}),
                         2 => json!({"tool":"replace","args":{"path":"ESPC3_Web/app/page.jsx","version":version,
                             "before":"<main><h1>New project</h1></main>",
-                            "after":"<main><h1>ESP32-C3</h1><p>32-bit RISC-V · up to 160 MHz · Wi-Fi and Bluetooth LE</p></main>"}}),
-                        3 => json!({"tool":"write","args":{"path":"ESPC3_Web/next.config.mjs","version":version,
+                            "after":concat!(r#"<main><style>{`@keyframes signal{50%{transform:translateY(-6px)}} .signal{display:inline-block;animation:signal 2s ease-in-out infinite}@media(prefers-reduced-motion:reduce){.signal{animation:none}}`}</style><h1>ESP32-C3</h1>"#,
+                                r#"<p className="signal">Wireless microcontroller</p><details><summary>Technical specs</summary><p>32-bit RISC-V · up to 160 MHz · Wi-Fi and Bluetooth LE</p></details></main>"#)}}),
+                        3 => return json!({"local_error":"The Classroom service could not confirm this request.","http_status":503}),
+                        4 => json!({"tool":"write","args":{"path":"ESPC3_Web/next.config.mjs","version":version,
                             "content":"export default {output:'export',experimental:{cpus:1}};\n"}}),
-                        4 => json!({"text":"Customized the ESP32-C3 site. The production compiler has not run."}),
+                        5 => json!({"text":"Customized the ESP32-C3 site. The production compiler has not run."}),
+                        6 => json!({"text":"Reused the existing Next.js app."}),
+                        7 => json!({"tool":"replace","args":{"path":"ESPC3_Web/app/page.jsx","version":version,
+                            "before":"<summary>Technical specs</summary>","after":"<summary>Technical specifications</summary>"}}),
+                        8 => json!({"text":"Saved the clearer technical specifications label."}),
+                        9 => json!({"text":"Continued the existing Next.js app."}),
                         _ => panic!("Unexpected Next fixture inference."),
                     };
                     return json!({"content":body.to_string(),"provider":"tta-local","model":"staff-local",
@@ -943,6 +1133,13 @@ mod tests {
                     assert!(path.join("game.html").exists(),"{error} / {first}");
                     let session = first.lines().filter_map(|line|serde_json::from_str::<Value>(line).ok())
                         .find_map(|item|item["sessionID"].as_str().map(str::to_owned)).unwrap();
+                    let mut list = Command::new(&binary);
+                    child_environment(&mut list,&profile_root,&config,&format!("http://{address}"),&secret);
+                    let saved = list.current_dir(profile_root.join("workspace"))
+                        .args(["--standalone","session","list","--format","json"]).output().unwrap();
+                    assert!(saved.status.success(),"{}",String::from_utf8_lossy(&saved.stderr));
+                    let sessions = String::from_utf8_lossy(&saved.stdout);
+                    assert!(sessions.contains("Create a game.html showing Bird game."),"{sessions}");
                     let (listed,error,ok) = prompt("List project files",Some(&session));
                     assert!(ok && listed.contains("sketch/Blink.ino"),"{error} / {listed}");
                     let (second,error,ok) = prompt("Continue the game. Change its heading to show score 2.",Some(&session));
@@ -963,25 +1160,55 @@ mod tests {
                         let (first,error,ok) = prompt("Build an ESP32-C3 product site using Next.js in a folder called ESPC3_Web.",None);
                         assert!(ok && first.contains("Wait 23 seconds"),"{error} / {first}");
                         assert!(first.contains("Next.js scaffold"),"{first}");
+                        let three = next_source("ESPC3_Web");
+                        for (name, source) in &three { assert_eq!(fs::read_to_string(path.join(name)).unwrap(),*source); }
+                        assert!(!path.join("ESPC3_Web/next.config.mjs").exists());
+
                         let sess = first.lines().filter_map(|line|serde_json::from_str::<Value>(line).ok())
                             .find_map(|item|item["sessionID"].as_str().map(str::to_owned)).unwrap();
+                        let (unconfirmed,error,ok) = prompt("Continue",Some(&sess));
+                        assert!(ok && unconfirmed.contains("could not confirm") && unconfirmed.contains("No automatic retry") && !unconfirmed.contains("Wait 23 seconds"),"{error} / {unconfirmed}");
+                        assert!(fs::read_to_string(path.join("ESPC3_Web/app/page.jsx")).unwrap().contains("Wireless microcontroller"));
+                        assert!(!path.join("ESPC3_Web/next.config.mjs").exists());
                         let (follow,error,ok) = prompt("Continue",Some(&sess));
                         assert!(ok && follow.contains("Customized the ESP32-C3 site"),"{error} / {follow}");
-                        assert_eq!(fs::read_to_string(sibling).unwrap(),r#"{"unchanged":"unrelated-sibling"}"#);
-                        assert_eq!(next_count.load(Ordering::SeqCst),5);
+                        assert_eq!(fs::read_to_string(&sibling).unwrap(),r#"{"unchanged":"unrelated-sibling"}"#);
+                        let (repeated,error,ok) = prompt("Build an ESP32-C3 product site using Next.js in a folder called ESPC3_Web.",Some(&sess));
+                        assert!(ok && repeated.contains("Reused the existing Next.js app"),"{error} / {repeated}");
+                        let (edit,error,ok) = prompt("Edit the technical specs label and continue with the prior request.",Some(&sess));
+                        assert!(ok && edit.contains("Saved the clearer technical specifications label"),"{error} / {edit}");
+                        let (continued,error,ok) = prompt("Continue",Some(&sess));
+                        assert!(ok && continued.contains("Continued the existing Next.js app"),"{error} / {continued}");
+                        let (build,error,ok) = prompt("Build the Next.js app",Some(&sess));
+                        assert!(ok && build.contains("Build Next.js") && build.contains("No compilation has run yet"),"{error} / {build}");
+                        assert_eq!(next_count.load(Ordering::SeqCst),10);
                         #[cfg(unix)]
                         {
                             let app = path.join("ESPC3_Web");
+                            let unprepared = run_next_build(plan_next_build(&path).unwrap()).unwrap_err();
+                            assert!(unprepared.contains("npm install") && unprepared.contains("did not install dependencies"),"{unprepared}");
+                            assert!(!app.join("node_modules").exists());
                             std::os::unix::fs::symlink(&modules,app.join("node_modules")).unwrap();
-                            let home = path.join(".next-home");
-                            private_dir(&home).unwrap();
-                            let output = Command::new("node").current_dir(&app).env_clear()
-                                .env("PATH","/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin")
-                                .env("HOME",home).env("CI","true").env("NEXT_TELEMETRY_DISABLED","1")
-                                .args(["node_modules/next/dist/bin/next","build","--webpack"]).output().unwrap();
-                            assert!(output.status.success(),"{}",String::from_utf8_lossy(&output.stderr));
+                            let plan = plan_next_build(&path).unwrap();
+                            assert_eq!(plan.folder, app);
+                            let verify_grant = |permissions: &'static [&'static str]| {
+                                crate::identity::fixture_portal(role, move |operation,data| {
+                                    assert_eq!(operation, "projects");
+                                    assert!(data.is_none());
+                                    Ok(json!({"projects":[{"id":"fixture-app","environments":{"staging":permissions}}]}))
+                                })
+                            };
+                            assert!(authorize_local_build(&verify_grant(&["read"]), "fixture-app", &path).is_err());
+                            let _lease = authorize_local_build(&verify_grant(&["read","build"]), "fixture-app", &path).unwrap();
+                            let receipt = run_next_build(plan).unwrap();
+                            assert!(receipt.contains("Static export:"));
                             let result = fs::read_to_string(app.join("out/index.html")).unwrap();
                             assert!(result.contains("ESP32-C3") && result.contains("160 MHz"));
+                            assert!(result.contains("<summary>Technical specifications</summary>") && result.contains("@keyframes signal"));
+                            assert_eq!(fs::read_to_string(app.join("package.json")).unwrap(),three[0].1);
+                            assert_eq!(fs::read_to_string(app.join("app/layout.jsx")).unwrap(),three[1].1);
+                            assert!(fs::read_to_string(app.join("app/page.jsx")).unwrap().contains("Wireless microcontroller"));
+                            assert_eq!(fs::read_to_string(&sibling).unwrap(),r#"{"unchanged":"unrelated-sibling"}"#);
                         }
                     }
                 }));
